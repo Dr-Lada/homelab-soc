@@ -85,7 +85,7 @@ The original deployment ran the connector on the same Pi Zero 2 W hosting Pi-hol
 - [x] New resource (Proxmox web UI) scoped to port 8006, reachable remotely
 - [x] End-to-end test from mobile data confirmed for all resources
 - [x] Old Pi connector cleanly decommissioned
-- [ ] Negative-access test: confirm a host *not* defined as a Resource is unreachable through the client
+- [x] Negative-access test: confirmed from an external network (mobile data) that an internal host *not* defined as a Resource is unreachable through the client — the ZTNA boundary only opens what is explicitly granted
 
 ## Lessons learned
 
@@ -95,5 +95,4 @@ The original deployment ran the connector on the same Pi Zero 2 W hosting Pi-hol
 
 ## Next steps
 
-- Complete the negative-access test
 - Consider exposing the replica Pi-hole and Suricata VMs as individual Resources if direct access becomes useful beyond the Proxmox console
