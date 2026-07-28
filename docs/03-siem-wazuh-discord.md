@@ -85,7 +85,15 @@ The 12 severity-1 events were individually triaged: a Steam client user-agent (o
 
 The first tuning attempt placed suppression rules *above* the severity-promotion rules in `local_rules.xml`, on the assumption that earlier-in-file wins. The soak data disproved this: ~2,500 CINS/Dshield/Spamhaus events — all matching a suppression pattern — still arrived in Discord at level 7, while the suppression rule had **zero** matches.
 
-Sibling rules at the same `if_sid` level do not reliably evaluate in file order. The correct, deterministic mechanism is **parent/child overriding**: make each demotion rule a *child of the promotion rule* via `if_sid`. A child is evaluated only after its parent matches, and its verdict replaces the parent's.
+Position in the file is not what decides the winner. Among sibling rules hanging off the same parent, Wazuh favours the **higher-level** rule, so a level-3 suppression rule will always lose to a level-7 promotion rule no matter which is written first. That is exactly what happened: the level-7 severity mapping won every contest against the level-3 demotion sitting above it.
+
+The deterministic mechanism is **parent/child overriding**: make each demotion rule a *child of the promotion rule* via `if_sid`. A child is evaluated only after its parent has matched, and its verdict replaces the parent's — level ordering no longer applies because the rules are no longer siblings competing for the same event.
+
+This same behaviour resurfaced later from a different direction. A separate, pre-existing custom ruleset on this manager (`0999-malicious-ioc-rules.xml`, matching Suricata events against CDB lists of known-bad IPs and domains) contains rules at **level 9**. Being a sibling at level 9, it outranks the level-7 severity promotion — so any Suricata event from a listed IP fires the IOC rule and never reaches the demotion children at all. That is not a bug: an IP-reputation match arguably *should* outrank generic severity mapping, and empirically it produces roughly one alert every few days. But it explains a confusing observation — behaviour in production not matching `wazuh-logtest` — and it is worth stating plainly:
+
+> `wazuh-logtest` evaluates an event against the **whole** loaded ruleset, but only reveals the winner. If an unexpected rule ID appears in production, another ruleset is competing for the same events. Check what else is loaded before assuming your own rules are broken.
+
+That file was also found in `/var/ossec/ruleset/rules/`, which Wazuh overwrites on upgrade. It has been moved to `/var/ossec/etc/rules/` where custom content belongs.
 
 ## Finding 2 — Silent event loss in the JSON decoder
 
@@ -159,6 +167,13 @@ Design principle: **direction-aware alerting**. Inbound hits from reputation-lis
     <description>Suricata (inbound WAN noise): $(alert.signature)</description>
   </rule>
 
+  <!-- Child of 100100: own gaming traffic is not a severity-1 incident -->
+  <rule id="100110" level="3">
+    <if_sid>100100</if_sid>
+    <field name="alert.signature">^ET USER_AGENTS Steam HTTP Client User-Agent</field>
+    <description>Suricata Info (own gaming traffic): $(alert.signature)</description>
+  </rule>
+
   <!-- ET INFO handling (Suricata severity 3 events) -->
   <rule id="100102" level="0">
     <if_sid>86601</if_sid>
@@ -195,6 +210,110 @@ Result — the event that previously produced a level-7 Discord alert now lands 
 
 Phase 2 of the same test doubled as verification of the decoder fix: the event flattened to ~38 fields and decoded cleanly.
 
+## Production validation (extended soak)
+
+`wazuh-logtest` proves a rule *can* fire. Only production proves it *does*. A second soak — roughly 59 hours after the tuning was deployed — was audited against the SIEM's own archived alerts rather than the sensor's log:
+
+| Rule | Hits | Effect |
+|---|---|---|
+| 100105 | 522 | CINS reputation hits demoted |
+| 100103 | 471 | ET INFO held at dashboard level |
+| 100106 | 178 | Dshield demoted |
+| 100107 | 46 | Spamhaus demoted |
+| 100108 | 24 | Inbound port scans demoted |
+| 100109 | 8 | SNMP probes demoted |
+| 100101 | 52 | Severity 2 → Discord |
+| 100100 | 1 | Severity 1 → Discord |
+
+778 events demoted away from the alert channel in a single day, one genuine high-severity alert delivered. The tuning is doing real work, not passing a synthetic test.
+
+Two additional findings from that window:
+
+**A real attack, correctly surfaced.** Among the severity-1 events was an inbound exploit attempt against the WAN:
+
+```
+ET EXPLOIT Realtek SDK - Command Execution/Backdoor Access Inbound (CVE-2021-35394)
+```
+
+An unauthenticated RCE against Realtek-based devices, mass-scanned by IoT botnets. Nothing in this network is a Realtek SDK device and the traffic was NAT-blocked, so it went nowhere — but it is exactly the class of event the HIGH channel exists for, and it arrived cleanly rather than buried under reputation-list noise.
+
+**A new noise source: own gaming traffic.** `ET USER_AGENTS Steam HTTP Client User-Agent` is a **severity-1** signature, so every Steam connectivity check was firing a red Discord embed. Fourteen events in the window — outbound, from this network, entirely benign. Demoted via rule 100110 (child of 100100), keeping the HIGH channel reserved for events like the Realtek attempt above.
+
+## Detection health monitoring
+
+The most important lesson of this project came from a failure documented in [doc 02](./02-ids-suricata.md): a stale `HOME_NET` after an ISP address change left the sensor unable to match any direction-aware signature for roughly 24 hours. Nothing crashed. No error was logged. Alert volume simply fell from ~900/hour to ~1/hour, and it was found by accident.
+
+**Every detection failure looks like a quiet day.** A dead mirror port, a broken ruleset update, a stopped service, a stale variable — all produce the same symptom: silence. Alerting only on *events that arrive* cannot catch a system that has stopped producing events.
+
+The fix is to alert on the **absence** of expected volume. `/usr/local/sbin/detection-health-check.sh` on the sensor, hourly:
+
+```bash
+#!/bin/bash
+# Alert if Suricata's alert volume for the previous hour falls below a floor.
+# A sensor that has gone blind (stale HOME_NET, dead mirror port, broken
+# ruleset) produces silence, not errors - this is what makes that visible.
+
+EVE=/var/log/suricata/eve.json
+FLOOR=50
+HOUR=$(date -d '1 hour ago' +%Y-%m-%dT%H)
+
+COUNT=$(tail -n 150000 "$EVE" | grep "\"timestamp\":\"$HOUR" | grep -c '"event_type":"alert"')
+
+if [ "$COUNT" -lt "$FLOOR" ]; then
+    logger -t detection-health "LOW ALERT VOLUME: $COUNT alerts in hour $HOUR (floor $FLOOR) - sensor may be blind"
+else
+    logger -t detection-health "OK: $COUNT alerts in hour $HOUR"
+fi
+```
+
+The floor of 50 sits far below the healthy baseline (~700–900/hour) and far above the observed blind state (1–22/hour), so it tolerates quiet nights without tolerating blindness.
+
+The sensor's agent ships only the two relevant journald tags to the manager — not the whole journal:
+
+```xml
+<localfile>
+  <log_format>journald</log_format>
+  <location>journald</location>
+  <filter field="SYSLOG_IDENTIFIER">^homenet$|^detection-health$</filter>
+</localfile>
+```
+
+And the manager turns them into alerts:
+
+```xml
+<group name="detection_health,">
+
+  <rule id="100120" level="10">
+    <program_name>detection-health</program_name>
+    <match>LOW ALERT VOLUME</match>
+    <description>Detection health: Suricata alert volume below floor - sensor may be blind</description>
+  </rule>
+
+  <rule id="100121" level="10">
+    <program_name>homenet</program_name>
+    <match>HOME_NET update FAILED</match>
+    <description>Detection health: HOME_NET auto-update FAILED - sensor may go blind</description>
+  </rule>
+
+  <rule id="100122" level="7">
+    <program_name>homenet</program_name>
+    <match>HOME_NET updated</match>
+    <description>Detection health: HOME_NET updated after WAN IP change</description>
+  </rule>
+
+  <rule id="100123" level="0">
+    <program_name>detection-health</program_name>
+    <match>OK:</match>
+    <description>Detection health: hourly check OK</description>
+  </rule>
+
+</group>
+```
+
+Rule 100123 exists specifically to *suppress* the hourly all-clear: the heartbeat stays in the journal for troubleshooting but never reaches Discord. Health monitoring that pages hourly gets muted, and a muted channel is worse than no channel.
+
+Verified end-to-end by injecting a synthetic low-volume message on the sensor and confirming rule 100120 fired at level 10 with a Discord embed delivered.
+
 ## Verification checklist
 
 - [x] Suricata `eve.json` ingested and decoded by Wazuh (JSON decoder, post-fix, zero drop errors)
@@ -203,6 +322,11 @@ Phase 2 of the same test doubled as verification of the decoder fix: the event f
 - [x] Severity 1 → level 10, severity 2 → level 7 promotions intact for everything not explicitly demoted
 - [x] Level 7+ alerts deliver formatted Discord embeds within seconds
 - [x] Baseline documented; every severity-1 soak event individually explained
+- [x] **Production validation:** 778 demotion-rule hits confirmed in archived alerts over a ~59h window — the ruleset works outside the test harness
+- [x] Own gaming traffic (Steam, severity 1) demoted via rule 100110 — verified with `wazuh-logtest`
+- [x] Competing IOC ruleset identified, understood, and relocated out of the upgrade-overwritten directory
+- [x] Detection health monitoring live: hourly volume floor check, alerting to Discord, verified end-to-end
+- [x] Decoder fix held over 72h — zero dropped events
 
 ## Lessons learned
 
@@ -210,10 +334,13 @@ Phase 2 of the same test doubled as verification of the decoder fix: the event f
 - **Understand the engine, not just the syntax.** The file-order assumption was plausible, produced no errors, and silently failed. The `if_sid` parent/child pattern is Wazuh's actual precedence mechanism — and `wazuh-logtest` is the difference between believing a rule works and knowing it does.
 - **Pipelines fail silently; count everything.** A million events a day were vanishing with no dashboard symptom at all — only an error log and a `grep -c` exposed it. Any stage that can drop data needs a way to see that it's dropping data.
 - **Direction is the cheapest triage signal.** The same blocklisted IP means "background radiation" inbound and "possible compromise" outbound; encoding that distinction into the ruleset keeps the alert channel quiet without going blind.
+- **Alert on absence, not just presence.** Every detection failure in this project — dropped decoder events, a stale `HOME_NET` — manifested as *less* output, never as an error. A monitoring system that only reacts to incoming alerts is blind to its own blindness. Knowing the expected volume and alerting when reality falls below it is the single highest-value control built here.
+- **Verify in production, not just in the test harness.** `wazuh-logtest` said the rules worked; it took auditing archived alerts to prove they were firing at scale, and to discover a competing ruleset that had been quietly winning certain events all along. A test harness evaluates your assumptions; production evaluates reality.
+- **Suppress your own heartbeat.** The all-clear message from a health check is deliberately routed to level 0. Monitoring that pages on success trains its reader to ignore it, which defeats the purpose more thoroughly than having no monitoring at all.
 
 ## Next steps
 
-- Extend the soak with the corrected `HOME_NET` and re-verify the severity-1 distribution
+- Tune the health-check floor once a full week of overnight baselines is available
 - Add Wazuh agents on lab hosts to correlate network alerts with host telemetry (also addresses the pre-NAT attribution gap from doc 02)
 - Trim `eve.json` at the source if decoder pressure returns; consider restricting logged event types to what the SIEM consumes
 - Grafana/ELK dashboards over the level-3 archive for trend analysis of background noise
