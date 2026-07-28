@@ -179,6 +179,50 @@ Status:
 - [ ] Full unattended dry-run: job executed with the desktop at the login screen (no user session), confirming it powers off on its own
 - [ ] First successful scheduled Sunday 07:00 run end-to-end
 
+## Proving it works
+
+### First successful run with automation in place
+
+The first job executed with the hooks live completed cleanly across all five guests in under two minutes:
+
+```text
+INFO: HOOK: sending WoL to backup target
+INFO: HOOK: storage online after 10s
+INFO: Starting Backup of VM 100 (qemu) ... suricata
+INFO: issuing guest-agent 'fs-freeze' command
+INFO: issuing guest-agent 'fs-thaw' command
+...
+INFO: HOOK: requesting idle-checked shutdown of backup target
+INFO: Active user session detected - refusing shutdown.
+INFO: Backup job finished successfully
+TASK OK
+```
+
+Two details worth noting. The `fs-freeze`/`fs-thaw` pair confirms the QEMU guest agent is active, so VM archives are **filesystem-consistent** rather than merely crash-consistent — which matters for the guests running databases. And the shutdown request at the end correctly refused, because a user was logged in: the safety check behaving as designed inside a real job rather than a manual test.
+
+### Restore test
+
+An archive is not a backup until it has been restored. The smallest container archive was restored to an unused VMID so that the live guest was never touched:
+
+```bash
+# Restore alongside the original, not over it
+pct restore 999 /mnt/pve/proxmox-backups/dump/vzdump-lxc-103-<timestamp>.tar.zst --storage local-lvm
+
+# Disconnect the clone's network BEFORE first boot
+pct set 999 --net0 name=eth0,bridge=vmbr0,link_down=1
+
+pct start 999
+pct exec 999 -- systemctl is-system-running
+pct exec 999 -- ls -la /etc/nebula-sync/
+pct exec 999 -- systemctl list-timers nebula-sync.timer --no-pager
+```
+
+Results: the container booted, its configuration file was present with its original content and timestamp, and its systemd timer was loaded and scheduled. The restore recovered **working state**, not just a bootable filesystem.
+
+The network-disable step turned out to be necessary rather than cautious. The restored container's timer is configured `Persistent=true`, so it fired a catch-up run within seconds of boot — with the network live, a duplicate service would have attempted a configuration sync against the production DNS instances. **A restored guest wakes up believing it is the original**, and anything it talks to on the network will believe that too. Isolate first, verify second.
+
+Cleanup afterwards (`pct stop 999`, `pct destroy 999`) removed the clone and its logical volume, leaving the original untouched throughout.
+
 ## Setup steps (original deployment)
 
 1. Created `/srv/proxmox-backups` on the Fedora desktop.
@@ -196,9 +240,10 @@ Status:
 - [x] Manual run confirmed archives written and visible
 - [x] First unattended failure root-caused and remediated (this document)
 - [x] Wake/shutdown automation built and component-tested (checklist above)
+- [x] **First successful run with hooks live** — all five guests, filesystem-consistent VM snapshots, `TASK OK`
+- [x] **Full restore test** — archive restored to an isolated VMID, booted, configuration and systemd units verified intact, clone destroyed
 - [ ] Full unattended dry-run with no user session present
 - [ ] First successful fully unattended scheduled run under the new design
-- [ ] **Full restore test** — proving a backup is *usable*, not merely present
 - [ ] Investigate and narrow the pre-existing broad firewall rule on the storage host
 
 ## Lessons learned
@@ -210,12 +255,12 @@ Status:
 - **Key-based SSH failures are silent by design.** A malformed `authorized_keys` entry (a duplicated `ssh-ed25519` prefix from a manual paste) caused sshd to skip the key without comment and fall back to a password prompt. Nothing in the client output said "your key is malformed" — the diagnosis came from reading the line character by character after the server log showed only a password failure. Auth debugging starts at the server, not the client.
 - **Forced-command SSH keys are a cheap, strong restriction.** Testing the key with a deliberately bogus command — and getting the intended script's output anyway — is a two-second verification that the restriction is real rather than assumed.
 - Scoping new firewall rules narrowly is correct even when a discovered pre-existing rule makes them partially redundant — the new rules stand on their own, and the discovery becomes a documented audit task instead of a silent workaround.
-- An untested backup is a hope, not a strategy — the restore test remains an explicit open item, deliberately sequenced after the wake automation (a restore test is meaningless if backups aren't reliably being produced in the first place).
+- An untested backup is a hope, not a strategy — and the test itself teaches things the backup job never will. Restoring beside the original rather than over it, and cutting the clone's network before first boot, are the two habits that keep a *verification* exercise from becoming an *incident*: a restored guest boots believing it is the original, and every service it can reach will agree.
 
 ## Next steps
 
 - Complete the unattended dry-run and confirm the first scheduled Sunday run end-to-end
 - Add failure alerting for the backup job (Proxmox notifications → existing Discord pipeline is the natural fit)
-- Perform a full test restore of at least one VM
+- Extend the restore test to a full VM (not just an LXC) once there is spare storage headroom
 - Audit and narrow the storage host's legacy firewall rule
 - Revisit dedicated NAS hardware once storage needs outgrow the desktop
