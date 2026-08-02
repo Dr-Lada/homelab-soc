@@ -47,6 +47,20 @@ Export definition on the storage host (`/etc/exports`):
 
 **Snapshot mode** backs up running guests via the underlying storage's snapshot capability — no VM downtime during the run.
 
+**Storage host firewall: hardened away from a distribution default.** During setup it surfaced that the storage host allowed inbound TCP and UDP across the entire 1025–65535 range, which made the carefully scoped NFS rules redundant at the network layer — any LAN host could already reach those ports. Investigation showed this was not leftover configuration from an earlier project: it ships in the distribution's default workstation firewall zone, which deliberately permits unsolicited traffic above port 1024 so desktop applications can bind high ports without prompting the user.
+
+That default is defensible for a general-purpose desktop. It is harder to defend for a machine that now stores full disk images of every guest in the lab — including the SIEM and the IDS sensor. The threat model here is not the internet (there is no port forwarding anywhere in this environment); it is a compromised device on the same LAN, which is precisely the scenario the rest of the lab exists to detect.
+
+The range was removed, leaving only the explicitly required services and the scoped NFS rich rules:
+
+```bash
+sudo firewall-cmd --permanent --zone=<workstation-zone> --remove-port=1025-65535/tcp
+sudo firewall-cmd --permanent --zone=<workstation-zone> --remove-port=1025-65535/udp
+sudo firewall-cmd --reload
+```
+
+Both critical paths were tested immediately before and after the change and produced identical results: the forced-command SSH channel from Proxmox, and NFS storage availability. Anything that later turns out to need inbound access (desktop pairing tools, in-home game streaming) gets a narrow port rule rather than reopening the range.
+
 ## Incident: first scheduled run failed (storage offline)
 
 The first fully unattended scheduled run failed immediately:
@@ -96,11 +110,16 @@ Verified with `ethtool <nic> | grep Wake-on` showing `g` (magic packet) after a 
 #!/bin/bash
 # Called by Proxmox after the weekly backup completes.
 # Shuts the machine down ONLY if no real user session is active.
-# (Greeter/login-screen sessions don't count as "in use".)
+# Excludes: the login greeter, and this script's own SSH session.
+
+MY_SESSION="${XDG_SESSION_ID:-}"
 
 for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$s" = "$MY_SESSION" ] && continue
     class=$(loginctl show-session "$s" -p Class --value)
-    if [ "$class" = "user" ]; then
+    name=$(loginctl show-session "$s" -p Name --value)
+    logger -t backup-shutdown "session $s: class=$class name=$name"
+    if [ "$class" = "user" ] && [ "$name" != "sddm" ]; then
         echo "Active user session detected - refusing shutdown."
         exit 0
     fi
@@ -110,7 +129,7 @@ echo "No active user sessions - shutting down in 2 minutes."
 /usr/sbin/shutdown -h +2 "Backup complete - automated shutdown (cancel: sudo shutdown -c)"
 ```
 
-Two deliberate details: the check filters on session **class**, because a display manager's greeter holds a session of its own — a naive "any session exists" test would refuse to shut down forever on a machine sitting at its login screen. And the two-minute delay leaves a cancellation window (`shutdown -c`) for anyone who sits down at exactly the wrong moment.
+Three deliberate details. The check filters on session **class**, because a display manager's greeter holds a session of its own — a naive "any session exists" test would refuse to shut down forever on a machine sitting at its login screen. It skips its **own** session, because the SSH connection that invokes the script registers as a logged-in user (see the incident below). And the two-minute delay leaves a cancellation window (`shutdown -c`) for anyone who sits down at exactly the wrong moment.
 
 #### Scoped SSH key (least privilege)
 
@@ -176,8 +195,8 @@ Status:
 - [x] Scoped SSH channel with forced-command restriction — verified rejecting arbitrary commands
 - [x] Idle-check shutdown script — verified refusing to power off an in-use machine
 - [x] WoL + shutdown hooks wired into the backup job and registered in `/etc/vzdump.conf`; both phases tested manually
-- [ ] Full unattended dry-run: job executed with the desktop at the login screen (no user session), confirming it powers off on its own
-- [ ] First successful scheduled Sunday 07:00 run end-to-end
+- [x] Full unattended dry-run: job executed against the login greeter with no user session, machine powered off on its own
+- [x] First scheduled Sunday run: woken from cold by the hook, all guests backed up, job completed successfully
 
 ## Proving it works
 
@@ -223,6 +242,69 @@ The network-disable step turned out to be necessary rather than cautious. The re
 
 Cleanup afterwards (`pct stop 999`, `pct destroy 999`) removed the clone and its logical volume, leaving the original untouched throughout.
 
+### First scheduled unattended run
+
+The first Sunday run under the new design executed on schedule from a genuinely powered-off machine:
+
+```text
+INFO: HOOK: sending WoL to backup target
+INFO: HOOK: storage online after 40s
+INFO: Starting Backup of VM 100 (qemu) ... suricata
+...
+INFO: Finished Backup of VM 104 (00:02:00)
+INFO: Backup job finished successfully
+```
+
+Boot time on the target confirmed `07:00:21` against a job start of `07:00:47` — the machine had been shut down the previous evening and was woken by the hook, not by a person. Storage came online in 40 seconds rather than the 10 seconds seen in manual testing, which is the difference between waking a sleeping NIC and cold-booting an entire desktop; the polling loop absorbed it without a fixed-sleep guess.
+
+### The shutdown leg failed — and the bug was the check itself
+
+The same run ended with:
+
+```text
+INFO: HOOK: requesting idle-checked shutdown of backup target
+INFO: Active user session detected - refusing shutdown.
+```
+
+No user was logged in. The desktop's own session records showed the first human login at `08:13`, over an hour after the hook ran at `07:03`.
+
+Adding session logging to the script produced the answer immediately:
+
+```text
+session 18: class=manager-early name=plasmalogin
+session 19: class=user name=root
+```
+
+The greeter (`plasmalogin`) was correctly ignored by the class filter. The blocker was `session 19` — **the SSH session created by the shutdown request itself.** When Proxmox connects to run the script, sshd opens a login session for root, and the script then counts that session as evidence that someone is using the machine. The check was refusing because it had been invoked.
+
+The fix excludes the script's own session before evaluating the rest:
+
+```bash
+#!/bin/bash
+# Shuts down ONLY if no real user session is active.
+# Excludes: the greeter, and this script's own SSH session.
+
+MY_SESSION="${XDG_SESSION_ID:-}"
+
+for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$s" = "$MY_SESSION" ] && continue
+    class=$(loginctl show-session "$s" -p Class --value)
+    name=$(loginctl show-session "$s" -p Name --value)
+    logger -t backup-shutdown "session $s: class=$class name=$name"
+    if [ "$class" = "user" ] && [ "$name" != "sddm" ]; then
+        echo "Active user session detected - refusing shutdown."
+        exit 0
+    fi
+done
+
+echo "No active user sessions - shutting down in 2 minutes."
+/usr/sbin/shutdown -h +2 "Backup complete - automated shutdown (cancel: sudo shutdown -c)"
+```
+
+Verified in both directions afterwards: still refuses with a user logged in, and shuts the machine down cleanly when triggered against the greeter.
+
+This is the second bug in the same twenty-line script, and both shared a shape: the check behaved correctly in every state it was *observed* in, and incorrectly in the one state it was written for. The first counted the login greeter as a user; the second counted its own invocation. Neither was visible without making the script report what it saw — the logging line added during diagnosis has been kept permanently for that reason.
+
 ## Setup steps (original deployment)
 
 1. Created `/srv/proxmox-backups` on the Fedora desktop.
@@ -242,9 +324,10 @@ Cleanup afterwards (`pct stop 999`, `pct destroy 999`) removed the clone and its
 - [x] Wake/shutdown automation built and component-tested (checklist above)
 - [x] **First successful run with hooks live** — all five guests, filesystem-consistent VM snapshots, `TASK OK`
 - [x] **Full restore test** — archive restored to an isolated VMID, booted, configuration and systemd units verified intact, clone destroyed
-- [ ] Full unattended dry-run with no user session present
-- [ ] First successful fully unattended scheduled run under the new design
-- [ ] Investigate and narrow the pre-existing broad firewall rule on the storage host
+- [x] **Scheduled unattended run** — machine woken from cold by the hook at 07:00, all guests backed up, job completed
+- [x] Shutdown leg fixed (self-referential session bug) and verified in both directions
+- [x] Storage host firewall narrowed — the distribution's default open high-port range removed (see below)
+- [ ] One clean end-to-end scheduled run with wake, backup, *and* shutdown all firing unattended
 
 ## Lessons learned
 
@@ -254,13 +337,12 @@ Cleanup afterwards (`pct stop 999`, `pct destroy 999`) removed the clone and its
 - Automation that powers off a shared-use machine must check for active sessions first — "the job finished" is not sufficient permission to pull the plug. The first draft of that check was subtly wrong: it treated *any* systemd session as "in use", including the display manager's own greeter, which would have made the machine refuse to shut down in exactly the unattended scenario it was written for. Filtering on session class fixed it — a good reminder to reason about what a check does in the state you *aren't* watching it in.
 - **Key-based SSH failures are silent by design.** A malformed `authorized_keys` entry (a duplicated `ssh-ed25519` prefix from a manual paste) caused sshd to skip the key without comment and fall back to a password prompt. Nothing in the client output said "your key is malformed" — the diagnosis came from reading the line character by character after the server log showed only a password failure. Auth debugging starts at the server, not the client.
 - **Forced-command SSH keys are a cheap, strong restriction.** Testing the key with a deliberately bogus command — and getting the intended script's output anyway — is a two-second verification that the restriction is real rather than assumed.
-- Scoping new firewall rules narrowly is correct even when a discovered pre-existing rule makes them partially redundant — the new rules stand on their own, and the discovery becomes a documented audit task instead of a silent workaround.
+- Scoping new firewall rules narrowly is correct even when a broader rule makes them redundant in the moment — and when that broader rule turns out to be a *vendor default* rather than someone's mistake, "the distribution chose this" is a reason to evaluate the choice against this machine's role, not a reason to leave it alone.
 - An untested backup is a hope, not a strategy — and the test itself teaches things the backup job never will. Restoring beside the original rather than over it, and cutting the clone's network before first boot, are the two habits that keep a *verification* exercise from becoming an *incident*: a restored guest boots believing it is the original, and every service it can reach will agree.
 
 ## Next steps
 
-- Complete the unattended dry-run and confirm the first scheduled Sunday run end-to-end
+- Confirm one clean scheduled run with all three legs (wake, backup, shutdown) firing unattended
 - Add failure alerting for the backup job (Proxmox notifications → existing Discord pipeline is the natural fit)
 - Extend the restore test to a full VM (not just an LXC) once there is spare storage headroom
-- Audit and narrow the storage host's legacy firewall rule
 - Revisit dedicated NAS hardware once storage needs outgrow the desktop

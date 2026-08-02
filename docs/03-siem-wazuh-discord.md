@@ -314,6 +314,40 @@ Rule 100123 exists specifically to *suppress* the hourly all-clear: the heartbea
 
 Verified end-to-end by injecting a synthetic low-volume message on the sensor and confirming rule 100120 fired at level 10 with a Discord embed delivered.
 
+## One week of steady-state operation
+
+A full week running unattended, with the corrected `HOME_NET`, the tuned ruleset, and health monitoring in place:
+
+| Measure | Result |
+|---|---|
+| Total Suricata alerts | ~200,000 |
+| Reaching Discord (level 7+) | ~115 for the week, roughly 16/day |
+| Health checks run | 96, zero false alarms |
+| `HOME_NET` auto-corrections | 3, all unattended |
+| Decoder events dropped | 0 |
+
+The alert channel's *content* is the point: SIPVicious VoIP scanning across several signature variants, inbound probes against SSH, MSSQL and MySQL, RPC portmap enumeration, SSDP amplification attempts, and traffic from hosts on known-compromised lists. Sixteen alerts a day is a volume a single analyst can genuinely review, and every one of them is real inbound activity rather than the environment talking to itself.
+
+Two further suppressions were added after reviewing the week:
+
+```xml
+  <rule id="100111" level="0">
+    <if_sid>86601</if_sid>
+    <field name="alert.signature">External IP Lookup Domain</field>
+    <description>Suricata: Suppressed own IP-lookup automation traffic</description>
+  </rule>
+
+  <rule id="100112" level="0">
+    <if_sid>86601</if_sid>
+    <field name="alert.signature">^ET INFO Session Traversal Utilities for NAT \(STUN Binding Request On Non-Standard High Port\)</field>
+    <description>Suricata: Suppressed STUN Noise (high port)</description>
+  </rule>
+```
+
+Rule 100111 has a pleasing origin: the `HOME_NET` automation checks the current WAN address by querying an external IP-lookup service, and the IDS was dutifully alerting on it several hundred times a week. **The monitoring system had become a source of its own alerts.** Worth noting the pattern was written *without* a leading anchor after the first attempt missed a variant — the same signature family appears as both `ET INFO External IP Lookup Domain (...)` and `ET INFO Observed External IP Lookup Domain (...) in TLS SNI`, and an anchored regex silently caught only one of them.
+
+Together the two rules remove roughly 5,900 events per week of self-generated traffic from the dashboard.
+
 ## Verification checklist
 
 - [x] Suricata `eve.json` ingested and decoded by Wazuh (JSON decoder, post-fix, zero drop errors)

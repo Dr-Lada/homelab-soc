@@ -144,6 +144,18 @@ Design points: the fetched value is regex-validated before use, so an empty or e
 
 The timer also runs `OnBootSec=2min`, covering the common case where the address changes during a router reboot while the sensor is down.
 
+**One week of operation vindicated the decision.** The journal recorded three separate address changes in seven days:
+
+```text
+Jul 30 03:28  <old-A> -> <new-B>
+Jul 30 05:35  <new-B> -> <new-C>
+Jul 31 03:31  <new-C> -> <new-D>
+```
+
+The ISP rotates the address roughly nightly, sometimes more than once. Without the timer, that would have been three separate blindness events of the kind described above, each lasting until someone happened to notice. With it, worst-case exposure is bounded by the check interval — under an hour, unattended, with no human involvement at any point.
+
+That is the strongest argument in this repository for the difference between documenting a risk and engineering it away. The caveat was accurate, well-written, and useless.
+
 ### Ruleset maintenance
 
 ```bash
