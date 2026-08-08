@@ -90,6 +90,59 @@ WantedBy=timers.target
 9. Ran a manual sync and confirmed the full chain: authentication → Teleporter → config sync → gravity rebuild → session cleanup.
 10. Enabled the systemd service + timer for automated 6-hour syncs.
 
+## Operational changes after several weeks of running
+
+### Role reversal: the VM became primary
+
+The original topology made the physical Pi the primary and the VM the replica, reflecting the order they were built in rather than their capabilities. Two things made that ordering wrong in hindsight: the VM runs on an always-on hypervisor with far more headroom, while the physical Pi is a Raspberry Pi Zero 2 W that proved too resource-constrained to even run an endpoint agent ([doc 06](./06-endpoint-monitoring.md)).
+
+The router's DNS order was swapped, and — more importantly — **the sync direction was reversed**. That second part is the one that actually matters: whichever instance is configured as `PRIMARY` is the source of truth, and the next sync overwrites the other. Changing the router without changing the sync would have meant making configuration changes on the VM and having them silently reverted every six hours.
+
+Worth being precise about what the primary/secondary designation does and doesn't buy: clients do not reliably prefer the first resolver. Most alternate, or race both and take the fastest answer. The practical benefit is a clearer mental model and the freedom to load the constrained device more lightly — not a guarantee that the VM handles most queries.
+
+### A two-scheduler conflict, hiding in plain sight
+
+Checking the sync timer during that work produced an alarming result:
+
+```text
+NEXT  LEFT  LAST                          PASSED             UNIT
+-     -     Tue 2026-07-21 18:00:22 UTC   2 weeks 3 days ago nebula-sync.timer
+```
+
+No next run scheduled, nothing fired in over two weeks. The obvious conclusion — syncing had silently stopped — was wrong. The service journal showed successful syncs every six hours, right up to that morning.
+
+Both observations were true, and the explanation is that **two schedulers were running**:
+
+- A `CRON` variable in the environment file activated the sync tool's own *internal* scheduler
+- A systemd `.timer` unit was configured to run the same tool
+
+When the timer fired once, weeks earlier, the process started, read its internal cron setting, and **never exited**. systemd therefore considered the oneshot service to be permanently "activating", which meant the timer could never fire again. One scheduler was doing all the work; the other was jammed open behind it.
+
+The redundancy was harmless. The consequence was not: **a long-lived process pins its configuration at start time.** The sync direction had just been reversed in the environment file, but the running process had loaded the old configuration weeks earlier and was still faithfully syncing the wrong way round. Only the manual test run picked up the change.
+
+The fix was to remove the internal `CRON` setting and let systemd own the schedule exclusively:
+
+```bash
+sed -i '/^CRON=/d' /etc/nebula-sync/.env
+systemctl restart nebula-sync.service
+```
+
+The service then ran once, exited `0/SUCCESS`, and the timer scheduled a real next run. One scheduler, visible in `systemctl list-timers`, and configuration re-read on every execution.
+
+### Right-sizing the blocklists
+
+A gravity update began reporting one source as inaccessible. Investigation showed the URL was live and healthy — but also that the local cached copy held **2.3 million entries**, and the combined database across all lists had reached **2.67 million domains**.
+
+That volume was doing very little extra work. The list in question was a maximal threat-intelligence feed running *alongside* a curated list that already covers the overwhelming majority of real-world threats. The marginal protection was small; the costs were not — long gravity rebuilds, substantial memory pressure on a 416 MB device, and a wider surface for false positives.
+
+Dropping it took the database from ~2.67 million to roughly 340,000 domains. Both instances rebuild gravity quickly now, and the constrained device is no longer holding millions of long-tail entries in memory for threats it will never encounter.
+
+One follow-up detail: after the sync propagated the list change, the replica reported an error counting its gravity domains — the pushed configuration had landed but its database rebuild had not completed cleanly. Running `pihole -g` directly on that instance resolved it. Config replication and database rebuild are separate steps, and the second can fail independently of the first.
+
+### Credential rotation
+
+The API app passwords used by the sync tool were rotated on both instances and updated in the environment file, then verified with a manual sync run. Not prompted by any incident — application credentials that have been read, copied, or pasted anywhere should be treated as spent, and rotating them is a two-minute operation.
+
 ## Verification
 
 - [x] Manual sync completes end-to-end (`Sync completed`)
@@ -104,6 +157,10 @@ WantedBy=timers.target
 - Pi-hole v6's permission model distinguishes session types for destructive operations; `webserver.api.app_sudo` is the specific, poorly-surfaced knob.
 - Version parity matters before automating replication between two instances of anything — resolving the mismatch early avoided a second, compounding source of drift.
 - Changing **one variable at a time** (one resolver active, then the other) was the step that isolated the true cause instead of accepting the first plausible explanation.
+- **A long-running process holds the configuration it started with.** Editing a config file changes what the *next* start reads, not what the current process believes. The sync direction was reversed in the file and still running backwards in memory — the kind of gap that produces "but I already fixed that" confusion days later.
+- **Two schedulers for one job is worse than either alone.** Not because of the duplicated work, but because the visible one appeared broken while the invisible one silently owned the behaviour. Any job worth scheduling is worth scheduling exactly once, somewhere it can be inspected.
+- **More blocklist entries is not more security.** Two and a half million extra domains bought negligible additional protection while costing rebuild time, memory on the weakest device, and false-positive surface. Maximal coverage lists have real costs and diminishing returns, and a home network is not the threat model they are built for.
+- **Configuration replication and state rebuild are separate failure domains.** The list change replicated successfully while the database rebuild that depended on it did not — worth verifying the end state rather than trusting a sync's success message.
 
 ## Next steps
 

@@ -69,6 +69,7 @@ Every document below describes not just *what* was built, but *why* each decisio
 | [03 — SIEM & Alert Triage](./docs/03-siem-wazuh-discord.md) | Wazuh, custom XML rules, Python, Discord webhooks | Baseline measurement, noise suppression, verified alert pipeline |
 | [04 — Redundant DNS & Sync](./docs/04-dns-pihole-nebula.md) | Pi-hole v6, Nebula Sync, REST API, systemd timers | HA local DNS with automated config parity |
 | [05 — Automated Backups](./docs/05-backups-proxmox-nfs.md) | Proxmox vzdump, NFS, Fedora | Disaster recovery for the entire virtualized stack |
+| [06 — Endpoint Monitoring](./docs/06-endpoint-monitoring.md) | Wazuh agents, SCA, CIS benchmarks | Host-level telemetry and measured configuration baselines |
 
 ---
 
@@ -81,6 +82,8 @@ Every document below describes not just *what* was built, but *why* each decisio
 * **Caught the sensor going blind — and built the control that makes it impossible to miss again.** An ISP address change left `HOME_NET` stale, silently disabling every direction-aware signature for ~24 hours; alert volume fell from ~900/hour to ~1/hour with no error anywhere. Root-caused, automated the fix, and added an hourly detection-health floor check that alerts when the sensor *stops* producing alerts. ([doc 02](./docs/02-ids-suricata.md), [doc 03](./docs/03-siem-wazuh-discord.md))
 * **Validated tuning in production, not just in a test harness.** Archived SIEM alerts show 778 demotion-rule hits in a single day — and revealed a competing IOC ruleset that had been quietly outranking the tuned rules for certain events. ([doc 03](./docs/03-siem-wazuh-discord.md))
 * **Direction-aware alerting policy.** Inbound hits from reputation-listed IPs against a NAT'd WAN port are background radiation (logged quietly at level 3); *outbound* connections to those same IPs would indicate internal compromise and still escalate to level 7+.
+* **Extended monitoring from the network to the endpoints.** Deployed agents across the lab's hosts for authentication, file-integrity, and inventory telemetry, and captured CIS benchmark baselines — then triaged the results rather than chasing the score, because a generic server checklist applied to a specialized appliance produces failures that would be actively harmful to "fix". ([doc 06](./docs/06-endpoint-monitoring.md))
+* **Declined to monitor one host, with measurements.** A 237 MB agent on a 416 MB device serving network-wide DNS would have degraded the service being protected. Measured first, then consciously excluded and documented. ([doc 06](./docs/06-endpoint-monitoring.md))
 * **Zero Trust everywhere.** No inbound ports anywhere in the lab — remote access is outbound-only, per-resource, identity-bound ZTNA.
 
 ## Repository Structure
@@ -93,5 +96,6 @@ Every document below describes not just *what* was built, but *why* each decisio
     ├── 02-ids-suricata.md
     ├── 03-siem-wazuh-discord.md
     ├── 04-dns-pihole-nebula.md
-    └── 05-backups-proxmox-nfs.md
+    ├── 05-backups-proxmox-nfs.md
+    └── 06-endpoint-monitoring.md
 ```
