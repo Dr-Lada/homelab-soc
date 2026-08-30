@@ -33,8 +33,8 @@ Every document below describes not just *what* was built, but *why* each decisio
                     │  Router   │ │  Proxmox VE host (MS-A2)         │
                     │  (BE550)  │ │                                  │
                     └─────┬─────┘ │  vmbr0 (mgmt) ── all guests      │
-                          │       │  vmbr1 (promisc, no IP)          │
-                  LAN 192.168.0.0/24      │                          │
+                          │       │  vmbr1 (promisc, no IP,          │
+                  LAN 192.168.0.0/24        MAC learning off)        │
                           │       │  ┌────▼────────┐                 │
         ┌─────────────────┤       │  │ Suricata VM │ ens19, passive  │
         │                 │       │  └────┬────────┘                 │
@@ -70,6 +70,7 @@ Every document below describes not just *what* was built, but *why* each decisio
 | [04 — Redundant DNS & Sync](./docs/04-dns-pihole-nebula.md) | Pi-hole v6, Nebula Sync, REST API, systemd timers | HA local DNS with automated config parity |
 | [05 — Automated Backups](./docs/05-backups-proxmox-nfs.md) | Proxmox vzdump, NFS, Fedora | Disaster recovery for the entire virtualized stack |
 | [06 — Endpoint Monitoring](./docs/06-endpoint-monitoring.md) | Wazuh agents, SCA, CIS benchmarks | Host-level telemetry and measured configuration baselines |
+| [07 — Patch Management & Vulnerability Measurement](./docs/07-patch-management.md) | Wazuh vulnerability detection, unattended-upgrades, apt pinning | Automated patching with a measured feedback loop |
 
 ---
 
@@ -79,12 +80,25 @@ Every document below describes not just *what* was built, but *why* each decisio
 * **Root-caused a direction-classification bug.** "Outbound TFTP" alerts turned out to be *inbound* internet scanners misclassified because `HOME_NET` was unset on a pre-NAT tap — on a WAN-side mirror, `HOME_NET` must be the public IP, not an RFC1918 range. Fixing it restored meaning to every direction-aware signature. ([doc 02](./docs/02-ids-suricata.md))
 * **Learned how Wazuh rule precedence actually works.** File-order "suppression before promotion" silently failed; the reliable pattern is making demotion rules *children* of the promotion rule via `if_sid`. Verified end-to-end with `wazuh-logtest`. ([doc 03](./docs/03-siem-wazuh-discord.md))
 * **Found ~1M silently dropped events/day.** Wazuh's JSON decoder was rejecting field-heavy Suricata events over its default 256-field limit — invisible except for `ossec.log` errors. Fixed via `analysisd.decoder_order_size` and verified the drop counter froze. ([doc 03](./docs/03-siem-wazuh-discord.md))
-* **Caught the sensor going blind — and built the control that makes it impossible to miss again.** An ISP address change left `HOME_NET` stale, silently disabling every direction-aware signature for ~24 hours; alert volume fell from ~900/hour to ~1/hour with no error anywhere. Root-caused, automated the fix, and added an hourly detection-health floor check that alerts when the sensor *stops* producing alerts. ([doc 02](./docs/02-ids-suricata.md), [doc 03](./docs/03-siem-wazuh-discord.md))
+* **Caught the sensor going blind twice, and learned that an untested control is a hypothesis.** An ISP address change left `HOME_NET` stale, silently disabling every direction-aware signature for ~24 hours. Root-caused it, automated the fix, and added an hourly alert-volume floor check. Weeks later the sensor went blind again for an unrelated reason — and that check ran on schedule throughout and reported healthy every hour, because it buckets by clock hour against a floor set at ~18% of baseline, and a 68-minute outage split across two buckets never approached it. Added a second control measuring `capture.kernel_packets` directly every five minutes, then proved it by taking the capture interface down and confirming the alert arrived. ([doc 02](./docs/02-ids-suricata.md), [doc 03](./docs/03-siem-wazuh-discord.md))
+* **A Linux bridge silently ate the mirror feed.** After a hypervisor reboot the sensor decoded ISP broadcast chatter and zero PPPoE — every packet of real traffic missing. The mirror delivers both directions into one bridge port, so the bridge learned the CPE and upstream router MACs there and then dropped every unicast frame addressed to them, because a bridge never forwards back out its ingress port. 778,663 of 785,463 packets discarded. The tell was that every surviving packet was broadcast or multicast. ([doc 02](./docs/02-ids-suricata.md))
+* **Four suppression rules that had never once fired.** They referenced `data.alert.signature_id` — the shape the field takes in `alerts.json`, not the name the rule engine sees — and carried no `if_sid`, placing them outside the rule tree entirely. The proof was already in the alert stream: a rule meant to suppress reputation hits at level 0 sat alongside those same hits arriving at level 3. Removed rather than repaired; working equivalents already existed. ([doc 03](./docs/03-siem-wazuh-discord.md))
+* **Measured patching instead of assuming it.** Vulnerability detection had been reporting an unpatched hypervisor for weeks — in the indexer, where nobody was looking. Patched every host, then watched findings fall from 4,708 to 1,791 with the index's delete counter confirming the drop was real. Roughly 40% survived on every host: CVEs acknowledged with no fix shipped. "Patch everything" gets you 60% of the way and then stops. ([doc 07](./docs/07-patch-management.md))
+* **Zeros in a security dashboard mean one of two things.** A Fedora workstation reported 2,801 packages to inventory and matched zero CVEs — not a clean host, an unmeasured one, because vulnerability feeds are per-distribution. The SIEM server never appeared in its own inventory at all. Both are gaps in the coverage matrix rather than green cells. ([doc 07](./docs/07-patch-management.md))
+* **Nothing in the lab restarted cleanly.** One hypervisor reboot surfaced three independent faults, each the same shape: no guest had start-on-boot configured, the capture interface had never been persisted, and the SIEM package repository had been left enabled so agents drifted ahead of their manager. All three had worked indefinitely and all three would have failed at the first power cut. Fixed, then verified by rebooting rather than by reading the config back. ([doc 02](./docs/02-ids-suricata.md), [doc 05](./docs/05-backups-proxmox-nfs.md))
 * **Validated tuning in production, not just in a test harness.** Archived SIEM alerts show 778 demotion-rule hits in a single day — and revealed a competing IOC ruleset that had been quietly outranking the tuned rules for certain events. ([doc 03](./docs/03-siem-wazuh-discord.md))
 * **Direction-aware alerting policy.** Inbound hits from reputation-listed IPs against a NAT'd WAN port are background radiation (logged quietly at level 3); *outbound* connections to those same IPs would indicate internal compromise and still escalate to level 7+.
 * **Extended monitoring from the network to the endpoints.** Deployed agents across the lab's hosts for authentication, file-integrity, and inventory telemetry, and captured CIS benchmark baselines — then triaged the results rather than chasing the score, because a generic server checklist applied to a specialized appliance produces failures that would be actively harmful to "fix". ([doc 06](./docs/06-endpoint-monitoring.md))
 * **Declined to monitor one host, with measurements.** A 237 MB agent on a 416 MB device serving network-wide DNS would have degraded the service being protected. Measured first, then consciously excluded and documented. ([doc 06](./docs/06-endpoint-monitoring.md))
 * **Zero Trust everywhere.** No inbound ports anywhere in the lab — remote access is outbound-only, per-resource, identity-bound ZTNA.
+
+## A recurring pattern
+
+Four independent subsystems in this repository fail the same way: by going quiet.
+
+The IDS goes blind and produces fewer alerts, not errors. The SIEM's decoder drops a million events a day with no dashboard symptom. The backup job fails and notifies a mailbox nobody reads. A suppression rule stops matching and simply produces nothing, which is indistinguishable from working perfectly.
+
+Each was found separately, and each remediation was the same in shape: alert on the *absence* of expected output rather than on the arrival of bad output. The lesson that took four occurrences to see clearly is that **"how would I know if this stopped working?" is a design question, not a post-incident one.**
 
 ## Repository Structure
 
@@ -97,5 +111,6 @@ Every document below describes not just *what* was built, but *why* each decisio
     ├── 03-siem-wazuh-discord.md
     ├── 04-dns-pihole-nebula.md
     ├── 05-backups-proxmox-nfs.md
-    └── 06-endpoint-monitoring.md
+    ├── 06-endpoint-monitoring.md
+    └── 07-patch-management.md
 ```

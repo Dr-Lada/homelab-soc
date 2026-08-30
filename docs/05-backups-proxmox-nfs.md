@@ -35,6 +35,8 @@ Fedora desktop (192.168.0.30)             daily-use machine, not always on
 | Job | All VMs/CTs, weekly (**Sunday 07:00**), keep last 3, `zstd`, snapshot mode |
 | Wake mechanism | Wake-on-LAN (magic packet) from the Proxmox host to the desktop NIC |
 
+**What that retention actually means.** Weekly with `keep-last=3` gives a recovery point objective of up to seven days and three weeks of history — not the one day a daily job would imply. Worth stating explicitly, because it is the number that matters when something is lost and it is easy to misremember in the direction that flatters the design.
+
 ## Key configuration
 
 Export definition on the storage host (`/etc/exports`):
@@ -277,33 +279,73 @@ session 19: class=user name=root
 
 The greeter (`plasmalogin`) was correctly ignored by the class filter. The blocker was `session 19` — **the SSH session created by the shutdown request itself.** When Proxmox connects to run the script, sshd opens a login session for root, and the script then counts that session as evidence that someone is using the machine. The check was refusing because it had been invoked.
 
-The fix excludes the script's own session before evaluating the rest:
-
-```bash
-#!/bin/bash
-# Shuts down ONLY if no real user session is active.
-# Excludes: the greeter, and this script's own SSH session.
-
-MY_SESSION="${XDG_SESSION_ID:-}"
-
-for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
-    [ "$s" = "$MY_SESSION" ] && continue
-    class=$(loginctl show-session "$s" -p Class --value)
-    name=$(loginctl show-session "$s" -p Name --value)
-    logger -t backup-shutdown "session $s: class=$class name=$name"
-    if [ "$class" = "user" ] && [ "$name" != "sddm" ]; then
-        echo "Active user session detected - refusing shutdown."
-        exit 0
-    fi
-done
-
-echo "No active user sessions - shutting down in 2 minutes."
-/usr/sbin/shutdown -h +2 "Backup complete - automated shutdown (cancel: sudo shutdown -c)"
-```
+The fix excludes the script's own session before evaluating the rest, as shown in the script above.
 
 Verified in both directions afterwards: still refuses with a user logged in, and shuts the machine down cleanly when triggered against the greeter.
 
 This is the second bug in the same twenty-line script, and both shared a shape: the check behaved correctly in every state it was *observed* in, and incorrectly in the one state it was written for. The first counted the login greeter as a user; the second counted its own invocation. Neither was visible without making the script report what it saw — the logging line added during diagnosis has been kept permanently for that reason.
+
+### Sustained operation
+
+Three consecutive weekly runs verified against the live storage rather than the task log:
+
+```text
+vzdump-qemu-100-<week1>.vma.zst   2.09 GB
+vzdump-qemu-100-<week2>.vma.zst   2.40 GB
+vzdump-qemu-100-<week3>.vma.zst   2.90 GB
+```
+
+Every guest present in all three generations, sizes consistent and growing gradually rather than truncating. Storage sits at roughly 20% of capacity.
+
+The growth is worth watching rather than ignoring: the SIEM archive climbed 7.23 → 7.42 → 7.46 GB across the same three weeks, and the sensor's from 2.09 to 2.90 GB, as indexed data and logs accumulate. At 20% used that is not a problem, but a `keep-last=3` policy against a growing dataset has a ceiling, and it is better to know where it is before hitting it.
+
+## Backups and snapshots are not the same tool
+
+Related discipline, worth separating explicitly because the two are easy to conflate.
+
+**Snapshots** are the right tool for a change you might need to undo in the next hour — a package upgrade, a config migration:
+
+```bash
+qm snapshot 104 pre-upgrade
+# ...do the risky thing...
+qm rollback 104 pre-upgrade     # if it goes wrong
+qm delsnapshot 104 pre-upgrade  # once satisfied
+```
+
+Rolling back is seconds; restoring a multi-gigabyte archive is not. But a snapshot lives on the same storage as the guest, so it protects against nothing that a backup protects against — not drive failure, not host loss, not accidental destruction of the VM.
+
+Two practical notes. On thin-provisioned storage a snapshot grows as the live disk diverges from it, so a forgotten snapshot on a write-heavy guest is a slow leak with an unpleasant ending; delete it once the change is confirmed. And `qm snapshot` without `--vmstate 1` captures disk only, so a rollback boots the guest fresh from that point rather than resuming it mid-flight — which is usually what you want for an upgrade, and is worth knowing rather than discovering.
+
+## Recovery is more than restoring
+
+A later hypervisor reboot — the first in 40 days — exposed a gap this document had not considered. Every guest came back **stopped**. None had start-on-boot configured.
+
+The backups were fine. The restore path was fine. But the simplest possible recovery scenario, a host that reboots, left the entire lab down until someone noticed and started five guests by hand. A power cut at 3 AM would have taken DNS, the IDS sensor, the SIEM and the remote-access connector offline until morning.
+
+The remote-access implication is the sharper one: the Twingate connector ([doc 01](./01-ztna-twingate.md)) is itself a guest. Reboot the host remotely and it does not come back, so there is no way in to fix it.
+
+Fixed with `onboot` and a deliberate startup order — DNS first so everything can resolve, remote access second so there is a way in if something later fails, then the SIEM with a longer settle delay, then the sensor:
+
+```bash
+qm set <pihole>   --onboot 1 --startup order=1,up=15
+pct set <twingate> --onboot 1 --startup order=2,up=10
+qm set <wazuh>    --onboot 1 --startup order=3,up=60
+qm set <suricata> --onboot 1 --startup order=4,up=15
+```
+
+Then verified the only way that means anything: by rebooting the host and confirming everything returned unattended.
+
+**A disaster recovery plan that only covers data loss is half a plan.** Restoring an archive is the dramatic scenario; the boring one — the host restarts and things do not come back — is far more likely and was completely untested.
+
+## Known gap: failures are still silent
+
+The original incident in this document went unnoticed for days because a failed backup notifies nobody. That remains true.
+
+Proxmox's notification target defaults to local mail, which on a headless hypervisor means root's mailbox and nowhere else. The job can fail every Sunday indefinitely and the only symptom is an absence of new archives — the same shape of silent failure documented throughout [doc 02](./02-ids-suricata.md) and [doc 03](./03-siem-wazuh-discord.md), in a different subsystem.
+
+Proxmox VE 9 supports webhook notification targets under Datacenter → Notifications. Pointing those at the same Discord channel the SIEM uses is the obvious fix and is tracked below.
+
+It is worth naming the pattern rather than just the task: **this is the third subsystem in this repository where the failure mode is silence and the remediation is to alert on absence.** The IDS needed a volume floor. The SIEM needed a capture check. Backups need a job-failure notification. Each was discovered independently, which suggests the question is worth asking of every component up front rather than after each one fails.
 
 ## Setup steps (original deployment)
 
@@ -322,27 +364,35 @@ This is the second bug in the same twenty-line script, and both shared a shape: 
 - [x] Manual run confirmed archives written and visible
 - [x] First unattended failure root-caused and remediated (this document)
 - [x] Wake/shutdown automation built and component-tested (checklist above)
-- [x] **First successful run with hooks live** — all five guests, filesystem-consistent VM snapshots, `TASK OK`
+- [x] **First successful run with hooks live** — all guests, filesystem-consistent VM snapshots, `TASK OK`
 - [x] **Full restore test** — archive restored to an isolated VMID, booted, configuration and systemd units verified intact, clone destroyed
 - [x] **Scheduled unattended run** — machine woken from cold by the hook at 07:00, all guests backed up, job completed
 - [x] Shutdown leg fixed (self-referential session bug) and verified in both directions
-- [x] Storage host firewall narrowed — the distribution's default open high-port range removed (see below)
+- [x] Storage host firewall narrowed — the distribution's default open high-port range removed
+- [x] **Three consecutive weekly runs verified against the storage itself**, not the task log — every guest present in all three generations, sizes consistent
+- [x] Guest start-on-boot configured and **verified by rebooting the host**, not by reading the config
 - [ ] One clean end-to-end scheduled run with wake, backup, *and* shutdown all firing unattended
+- [ ] Backup job failure alerting — currently silent, see *Known gap* above
+- [ ] Full VM restore test (only an LXC has been restored so far)
 
 ## Lessons learned
 
 - A backup destination is only as good as its actual write permissions — `no_root_squash` is exactly the kind of detail that's invisible until the first run fails.
-- **A documented risk is not a mitigated risk.** The power-state dependency was written down on day one and still caused the first real failure — writing "known caveat" in a doc doesn't page anyone at 4 AM. If a risk is real enough to document, it's real enough to either engineer away or actively monitor.
-- **Backup failures are silent by default.** The job failed and nothing anywhere in daily life surfaced it — it was noticed by checking the task log, days later. Coverage lapses are invisible in a way that outages are not; alerting on failed backup jobs is part of the same remediation.
-- Automation that powers off a shared-use machine must check for active sessions first — "the job finished" is not sufficient permission to pull the plug. The first draft of that check was subtly wrong: it treated *any* systemd session as "in use", including the display manager's own greeter, which would have made the machine refuse to shut down in exactly the unattended scenario it was written for. Filtering on session class fixed it — a good reminder to reason about what a check does in the state you *aren't* watching it in.
-- **Key-based SSH failures are silent by design.** A malformed `authorized_keys` entry (a duplicated `ssh-ed25519` prefix from a manual paste) caused sshd to skip the key without comment and fall back to a password prompt. Nothing in the client output said "your key is malformed" — the diagnosis came from reading the line character by character after the server log showed only a password failure. Auth debugging starts at the server, not the client.
-- **Forced-command SSH keys are a cheap, strong restriction.** Testing the key with a deliberately bogus command — and getting the intended script's output anyway — is a two-second verification that the restriction is real rather than assumed.
-- Scoping new firewall rules narrowly is correct even when a broader rule makes them redundant in the moment — and when that broader rule turns out to be a *vendor default* rather than someone's mistake, "the distribution chose this" is a reason to evaluate the choice against this machine's role, not a reason to leave it alone.
-- An untested backup is a hope, not a strategy — and the test itself teaches things the backup job never will. Restoring beside the original rather than over it, and cutting the clone's network before first boot, are the two habits that keep a *verification* exercise from becoming an *incident*: a restored guest boots believing it is the original, and every service it can reach will agree.
+- **A documented risk is not a mitigated risk.** The power-state dependency was written down on day one and still caused the first real failure — writing "known caveat" in a doc doesn't page anyone at 4 AM.
+- **Backup failures are silent by default**, and still are here. The job failed and nothing in daily life surfaced it; it was noticed by checking the task log days later. Coverage lapses are invisible in a way that outages are not.
+- Automation that powers off a shared-use machine must check for active sessions first — and the first draft of that check was subtly wrong in the exact state it was written for. Reason about what a check does in the state you *aren't* watching it in.
+- **Key-based SSH failures are silent by design.** A malformed `authorized_keys` entry caused sshd to skip the key without comment and fall back to a password prompt. Auth debugging starts at the server, not the client.
+- **Forced-command SSH keys are a cheap, strong restriction**, and testing one with a deliberately bogus command is a two-second verification that it is real rather than assumed.
+- Scoping new firewall rules narrowly is correct even when a broader rule makes them redundant — and when that broader rule turns out to be a *vendor default*, that is a reason to evaluate the choice against this machine's role, not a reason to leave it alone.
+- An untested backup is a hope, not a strategy — and the test itself teaches things the backup job never will. Restoring beside the original and cutting the clone's network before first boot are the two habits that keep a verification exercise from becoming an incident.
+- **Snapshots are not backups.** They live on the same storage, they grow while they exist, and they protect against a bad change rather than a lost disk. Both are worth having and neither substitutes for the other.
+- **Recovery includes restarting, not just restoring.** The dramatic scenario is a lost drive; the likely one is a host that reboots and brings nothing back with it. The second had never been tested here, and it failed.
+- **Three subsystems, one failure mode.** The IDS, the SIEM and the backup job each fail by going quiet. Asking "how would I know if this stopped working?" during design, rather than after the first outage, would have caught all three.
 
 ## Next steps
 
+- Add failure alerting for the backup job (Proxmox notification webhook → the existing Discord pipeline)
 - Confirm one clean scheduled run with all three legs (wake, backup, shutdown) firing unattended
-- Add failure alerting for the backup job (Proxmox notifications → existing Discord pipeline is the natural fit)
-- Extend the restore test to a full VM (not just an LXC) once there is spare storage headroom
+- Extend the restore test to a full VM, not just an LXC
+- Watch archive growth against the `keep-last=3` retention ceiling
 - Revisit dedicated NAS hardware once storage needs outgrow the desktop
