@@ -20,7 +20,7 @@ The trade-off is that a passive sensor fails silently. It has no traffic to bloc
 ## Architecture and mirror placement
 
 ```
-[ ONT ] ──► [ TL-SG105E managed switch ] ──► [ Router WAN (PPPoE) ]
+[ ONT ] ──► [ managed switch ] ──► [ Router WAN (PPPoE) ]
                     │
                     │ mirror port (ingress + egress copy of the WAN link)
                     ▼
@@ -44,7 +44,7 @@ This placement has consequences for configuration (see *HOME_NET on a pre-NAT ta
 
 | Component | Details |
 |---|---|
-| Switch | TP-Link TL-SG105E (5-port, ingress+egress port mirroring) |
+| Switch | Managed switch supporting ingress + egress port mirroring |
 | Mirror config | Source: router-facing WAN link · Destination: Proxmox host NIC |
 | Hypervisor | Proxmox VE 9.2 on Minisforum MS-A2 (Ryzen 9 8945HX, 16c/32t) |
 | Bridges | `vmbr0` — management, DHCP, internet · `vmbr1` — no IP, promiscuous, MAC learning disabled, mirror feed only |
@@ -114,9 +114,9 @@ The `bpf-filter` is a later addition. The ISP shares this L2 access segment with
 **How the HOME_NET requirement was discovered (real incident):** during baseline analysis ([doc 03](./03-siem-wazuh-discord.md)), six `ET TFTP Outbound TFTP Read Request` alerts fired — apparently something inside the network pulling files over TFTP, worth investigating. Extracting the flows showed the opposite:
 
 ```
-104.218.161.102 → 203.0.113.55:69
-147.185.132.40  → 203.0.113.55:69     # Palo Alto Cortex Xpanse research scanner
-65.49.1.70      → 203.0.113.55:69
+198.51.100.14 → 203.0.113.55:69
+198.51.100.87  → 203.0.113.55:69     # Palo Alto Cortex Xpanse research scanner
+198.51.100.203  → 203.0.113.55:69
 ```
 
 External internet scanners probing the WAN for open TFTP — *inbound* traffic wearing an *outbound* signature, because with `HOME_NET: any` the rule's directional constraint was meaningless. Fixing `HOME_NET` to the WAN /32 restored correct direction classification for the entire ruleset, verified by re-checking live alerts afterwards (own WAN IP as source on outbound DNS/STUN, external IPs as source on inbound scans).
