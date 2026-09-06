@@ -511,6 +511,44 @@ Without the deliberate break, this would have shipped as a control that detects 
 
 > A control you have not tested against the failure is a hypothesis. Testing the alerting path with a synthetic message is not the same as testing the control, and the difference is invisible until the real failure arrives.
 
+## Finding 5 — an unplanned power cut, two days later
+
+The controls above were built and tested deliberately. Two days later a mains power cut tested them for real, and produced a cleaner result than the synthetic test did.
+
+The hypervisor stayed up on a UPS. The network switch did not, so the mirror feed died while the sensor kept running — a failure mode nobody had designed a test for.
+
+```text
+12:34:18  NO CAPTURE: kernel_packets static at 24927618 - sensor is blind
+12:39:48  NO CAPTURE: kernel_packets static at 24927618 - sensor is blind
+12:44:58  NO CAPTURE: kernel_packets static at 24927618 - sensor is blind
+```
+
+Detected in roughly five minutes, against never for the hourly check during the previous outage. First real firing of the control.
+
+After power returned and the host rebooted, the hourly check caught it too:
+
+```text
+13:42:19  LOW ALERT VOLUME: 94 alerts in hour 12 (floor 150) - sensor may be blind
+```
+
+**At the old floor of 50 that would have stayed silent.** Raising it to 150 two days earlier was the difference between a signal and nothing. The counter-reset branch also behaved correctly, reading the subsequent Suricata restart as a restart rather than a second outage.
+
+Three separate changes validated by one event nobody arranged.
+
+### But two new gaps surfaced
+
+**The alert channel depends on the WAN.** The optical terminal lost power along with everything else, so the internet was down for the entire outage. All three `NO CAPTURE` alerts reached `alerts.json` — the detection pipeline worked perfectly — and every webhook post had nowhere to go.
+
+Nothing was lost; the alerts are all still in the archive. But nobody was notified, at the exact moment notification mattered. There is no clean fix in a home lab: a second delivery path means cellular, which is disproportionate here. It is recorded as a known limitation rather than solved, and it generalises usefully — **an alerting channel that shares infrastructure with the thing it monitors will be unavailable in precisely the incidents you built it for.**
+
+**The boot window swallows early events.** That `LOW ALERT VOLUME` message never became a Wazuh alert at all. The sensor logged it at 13:42, ten minutes after the host booted. The Wazuh VM starts third in the boot order behind a settle delay, so nothing was listening yet — and journald collection does not replay history on reconnect. The message went into a journal nobody was reading.
+
+Rule 100120 itself was fine, confirmed afterwards by injecting a test message and watching it produce an alert and a Discord embed. The gap is timing, not logic.
+
+That window is currently a minute or two, and it is exactly when things are most likely to be wrong: a sensor that comes back broken reports it into the void. Two mitigations are available — start the SIEM before the sensor in the boot order, or rely on the capture check's `OnBootSec=5min` second run, which does land after the manager is up. Neither is free, and the choice is recorded as open.
+
+> The most useful test of a monitoring system is an outage you did not schedule. The synthetic test proved the control worked. The real one proved which parts of the system around it did not.
+
 ## One week of steady-state operation
 
 A full week running unattended, with the corrected `HOME_NET`, the tuned ruleset, and health monitoring in place:
@@ -559,7 +597,10 @@ TimeoutStartSec=300
 - [x] Hourly volume floor check live, floor raised to ~55% of baseline
 - [x] **Five-minute capture check live and verified by taking the capture interface down** — `NO CAPTURE` alert delivered end to end
 - [x] Malformed integration configuration found and fixed as a direct result of that test
+- [x] **Both health controls validated by an unplanned power cut**, including the raised floor firing where the old value would not have
+- [x] Rule 100120 confirmed functional by direct message injection after the boot-window loss
 - [x] Decoder fix held over 72h — zero dropped events
+- [ ] Close or accept the boot-window gap between sensor start and manager readiness
 
 ## Lessons learned
 
@@ -571,6 +612,7 @@ TimeoutStartSec=300
 - **Alert on absence, not just presence.** Every detection failure in this project manifested as *less* output, never as an error.
 - **But absence needs the right time window.** The volume floor was correct in signal and wrong in resolution — an hourly bucket cannot see a sub-hour outage, and a floor at 18% of baseline requires losing nearly the whole hour. Choosing what to measure is only half of designing a control; choosing *how often* and *against what threshold* is the other half, and it is the half that failed here.
 - **A control you have not tested against the failure is a hypothesis.** The original health check was verified with a synthetic log message, which proved the alerting path and nothing about the detection logic. Breaking the system deliberately is the only test that counts — and it immediately exposed a broken delivery path that had been invisible in every log.
+- **An unscheduled outage is the best test there is.** The power cut validated three separate changes at once and then found two gaps the deliberate test could not have: the alert channel sharing infrastructure with the monitored system, and a blind window during startup. Neither is a bug in anything; both are consequences of how the pieces are arranged.
 - **Verify in production, not just in the test harness.** `wazuh-logtest` said the rules worked; auditing archived alerts proved they were firing at scale, and revealed a competing ruleset winning certain events all along.
 - **Suppress your own heartbeat.** The all-clear from a health check is deliberately routed to level 0. Monitoring that pages on success trains its reader to ignore it.
 - **Re-check remediations when the platform moves.** Relocating the IOC ruleset out of an upgrade-overwritten directory was correct when it was done and became a duplicate-definition bug months later when the vendor began shipping the same file. Configuration decisions have expiry dates.
@@ -578,6 +620,7 @@ TimeoutStartSec=300
 ## Next steps
 
 - Verify rule 100108's parent in production — the deployed configuration drifted to a severity-1 parent, which would prevent it firing against severity-2 ET SCAN events
+- Decide on the boot-window gap: reorder guest startup so the SIEM precedes the sensor, or accept it and rely on the capture check's post-boot run
 - Add Wazuh agents' journald log collection so host telemetry produces rule-matchable events, not only inventory state
 - Tune the volume floor once a full week of overnight baselines under the new value is available
 - Trim `eve.json` at the source if decoder pressure returns
