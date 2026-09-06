@@ -57,6 +57,7 @@ In practice:
 | Remote Network | `home-lab` (On-Premise) |
 | Resources | Physical Pi-hole (`:80`), Fedora desktop (`:22`), Proxmox web UI (`:8006`) |
 | Access policy | `homelab-admin` group, directly assigned per resource |
+| Start-on-boot | `onboot=1`, startup order 2 — second only to DNS |
 | Previous connector host | Raspberry Pi Zero 2 W (retired after migration) |
 
 ## Why the connector was migrated off the Pi
@@ -78,6 +79,33 @@ The original deployment ran the connector on the same Pi Zero 2 W hosting Pi-hol
 7. Verified end-to-end from a phone on mobile data (Wi-Fi off): both pre-existing and new resources reachable.
 8. Decommissioned the Pi connector (`systemctl stop` + `disable`), then removed it from the console.
 
+## The trade that came with the migration
+
+Moving the connector into a guest was the right call for isolation and resources. It also introduced a dependency that was not obvious at the time and went unnoticed for months: **the connector is now a guest on the same host it provides access to.**
+
+That was fine while nothing restarted. Then the hypervisor was rebooted for the first time in forty days, and every guest came back stopped — because none had `onboot` configured. The connector included.
+
+The sharp version of the problem: **reboot the hypervisor over Twingate and you cut the branch you are sitting on.** The connector goes down with the host, does not come back, and there is no remote path to start it. Recovery would require physical access. On the Pi Zero this could not have happened, because the Pi was an independent device that boots itself.
+
+Nothing had gone wrong. Nothing would have gone wrong until the first unattended restart, which is precisely when remote access matters most.
+
+Fixed with a deliberate startup order rather than simply enabling `onboot` everywhere:
+
+```bash
+pct set <connector> --onboot 1 --startup order=2,up=10
+```
+
+DNS starts first so everything can resolve; **the connector starts second, before the SIEM and the sensor**, so that if a later guest fails there is still a way in to fix it. Ordering an availability dependency ahead of the things that depend on it is the whole point.
+
+Verified the only way that means anything — by rebooting the host and confirming the connector returned and the resources were reachable from mobile data without anyone touching it.
+
+**Then validated for real.** A mains power cut took the whole lab down some days later. Every guest returned unattended, in order, connector included. That is the difference between a configuration that is believed to work and one that has been observed working.
+
+Two habits fell out of this and now apply lab-wide:
+
+- Anything that provides *access* to a system must come back before the things it provides access to.
+- Never reboot the hypervisor through the connector the hypervisor hosts. Do it from the LAN, or from the Proxmox console, which needs no guest running at all.
+
 ## Verification
 
 - [x] New connector (LXC) shows Connected with zero open inbound firewall ports
@@ -86,13 +114,19 @@ The original deployment ran the connector on the same Pi Zero 2 W hosting Pi-hol
 - [x] End-to-end test from mobile data confirmed for all resources
 - [x] Old Pi connector cleanly decommissioned
 - [x] Negative-access test: confirmed from an external network (mobile data) that an internal host *not* defined as a Resource is unreachable through the client — the ZTNA boundary only opens what is explicitly granted
+- [x] **Connector survives a host restart** — `onboot` set with startup order 2, verified by rebooting rather than by reading the config
+- [x] **Validated by an unplanned power cut** — connector returned with no intervention
 
 ## Lessons learned
 
 - A brief period of apparent "slowness" during testing was an authentication prompt waiting for input, not a performance problem — check whether something is waiting on *you* before troubleshooting infrastructure.
 - Running two connectors on one Remote Network during migration is a clean, low-risk cutover pattern — Twingate doesn't force one at a time.
 - Third-party services on a Proxmox host belong in a VM or LXC, never on the hypervisor itself — the same principle applied consistently across this lab (Suricata, Nebula Sync, this connector).
+- **Consolidation creates dependencies, and they are easy to miss because they cost nothing until something restarts.** Moving the connector from an independent device into a guest was correct on every axis except availability, and that axis stayed invisible for months. The gain was real; so was the trade, and it should have been written down at the time rather than discovered by a reboot.
+- **Remote access infrastructure needs a recovery path that does not depend on itself.** The Proxmox console serves that role here — it requires no guest to be running and no connector to be up. Every remote-access design needs an answer to "how do I fix this if this is what's broken?"
+- **Boot order is a design decision, not a detail.** Access before workloads, DNS before everything.
 
 ## Next steps
 
 - Consider exposing the replica Pi-hole and Suricata VMs as individual Resources if direct access becomes useful beyond the Proxmox console
+- Evaluate whether a second connector on independent hardware is worth the complexity, so remote access survives losing the hypervisor entirely rather than merely surviving its reboot

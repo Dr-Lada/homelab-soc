@@ -51,6 +51,7 @@ Nebula Sync runs in its own small LXC — not on either Pi-hole — and periodic
 | Auth | Per-instance **app passwords** — not the main admin credential |
 | Schedule | Every 6 hours via `nebula-sync.timer` |
 | Scope | Full sync (Teleporter) + config sync + gravity rebuild on replica |
+| Start-on-boot | Pi-hole VM: `onboot=1`, startup order **1** · nebula-sync LXC: `onboot=1`, order 5 |
 
 ## Deployment decisions worth noting
 
@@ -143,6 +144,27 @@ One follow-up detail: after the sync propagated the list change, the replica rep
 
 The API app passwords used by the sync tool were rotated on both instances and updated in the environment file, then verified with a manual sync run. Not prompted by any incident — application credentials that have been read, copied, or pasted anywhere should be treated as spent, and rotating them is a two-minute operation.
 
+### The redundancy had a hole in it
+
+Promoting the VM to primary made sense on capability grounds. It also quietly moved the more capable resolver onto a platform that, unlike the physical Pi, **does not restart itself**.
+
+That went unnoticed until the hypervisor was rebooted for the first time in forty days and every guest came back stopped — none had `onboot` configured. The Pi Zero would have returned on its own the moment power came back, because it is an independent device. The VM would not, and neither would the sync container.
+
+So the actual failure mode was worse than losing one resolver. After any host restart the network would have been left with **one Pi-hole and no sync**, running whatever configuration it happened to hold, with the designated source of truth offline — the exact configuration-drift scenario this project was built to prevent, reintroduced through an availability gap rather than a sync failure.
+
+Fixed with explicit boot ordering, and **DNS deliberately placed first**:
+
+```bash
+qm set <pihole-vm>   --onboot 1 --startup order=1,up=15
+pct set <nebula-sync> --onboot 1 --startup order=5
+```
+
+DNS starts before anything else on the host, because every other guest may want to resolve names as it comes up. The sync container starts last, after both Pi-hole instances are reachable — a sync that fires against a resolver that has not finished booting is a wasted run at best.
+
+Verified by rebooting the host rather than by reading the configuration back, then **validated for real by a mains power cut** some days later: both resolvers and the sync container returned unattended, in order, with nobody present.
+
+One detail worth noting given `Persistent=true` on the timer: after a host restart the sync fires a catch-up run within seconds of the container booting. That is desirable here — it re-establishes parity immediately — but it is the same behaviour that made a restored backup clone attempt a live sync during a restore test ([doc 05](./05-backups-proxmox-nfs.md)). A persistent timer means a freshly booted instance acts immediately, whether or not it should.
+
 ## Verification
 
 - [x] Manual sync completes end-to-end (`Sync completed`)
@@ -150,6 +172,8 @@ The API app passwords used by the sync tool were rotated on both instances and u
 - [x] Blocklists and domain counts match between primary and replica
 - [x] A change on primary (new allowlist entry) propagates to the replica on sync
 - [x] YouTube and general browsing show no inconsistency symptoms with both resolvers active
+- [x] **Both DNS instances and the sync container survive a host restart** — `onboot` with explicit ordering, verified by rebooting
+- [x] **Validated by an unplanned power cut** — everything returned unattended, DNS first
 
 ## Lessons learned
 
@@ -157,12 +181,15 @@ The API app passwords used by the sync tool were rotated on both instances and u
 - Pi-hole v6's permission model distinguishes session types for destructive operations; `webserver.api.app_sudo` is the specific, poorly-surfaced knob.
 - Version parity matters before automating replication between two instances of anything — resolving the mismatch early avoided a second, compounding source of drift.
 - Changing **one variable at a time** (one resolver active, then the other) was the step that isolated the true cause instead of accepting the first plausible explanation.
-- **A long-running process holds the configuration it started with.** Editing a config file changes what the *next* start reads, not what the current process believes. The sync direction was reversed in the file and still running backwards in memory — the kind of gap that produces "but I already fixed that" confusion days later.
-- **Two schedulers for one job is worse than either alone.** Not because of the duplicated work, but because the visible one appeared broken while the invisible one silently owned the behaviour. Any job worth scheduling is worth scheduling exactly once, somewhere it can be inspected.
-- **More blocklist entries is not more security.** Two and a half million extra domains bought negligible additional protection while costing rebuild time, memory on the weakest device, and false-positive surface. Maximal coverage lists have real costs and diminishing returns, and a home network is not the threat model they are built for.
-- **Configuration replication and state rebuild are separate failure domains.** The list change replicated successfully while the database rebuild that depended on it did not — worth verifying the end state rather than trusting a sync's success message.
+- **A long-running process holds the configuration it started with.** Editing a config file changes what the *next* start reads, not what the current process believes.
+- **Two schedulers for one job is worse than either alone.** Not because of the duplicated work, but because the visible one appeared broken while the invisible one silently owned the behaviour.
+- **More blocklist entries is not more security.** Two and a half million extra domains bought negligible additional protection while costing rebuild time, memory on the weakest device, and false-positive surface.
+- **Configuration replication and state rebuild are separate failure domains.** The list change replicated successfully while the database rebuild that depended on it did not.
+- **Redundancy across two platforms is only redundancy if both recover independently.** A physical device reboots itself; a virtual machine reboots only if someone told the hypervisor to start it. Two instances on unequal footing look identical on a diagram and behave very differently after a power cut.
+- **Moving a service to better hardware can move it to worse availability**, and the trade is invisible until something restarts. Worth asking of any promotion or consolidation: what did this become dependent on that it wasn't before?
 
 ## Next steps
 
 - Directly verify DoH/DoT upstream settings survive sync as expected
 - Revisit the 6-hour cadence if faster propagation of manual changes becomes desirable
+- Consider whether the sync should run a verification pass after a host restart rather than relying on the catch-up run alone
