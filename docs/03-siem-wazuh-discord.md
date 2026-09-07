@@ -145,9 +145,15 @@ A later round of tuning added four rules to suppress specific Suricata signature
 
 Two independent faults in four lines.
 
-**The field name was wrong.** `data.alert.signature_id` is the JSON path as it appears in `alerts.json`, not the decoded field name. The `data.` prefix is added when the alert is written out; the rule engine sees `alert.signature_id`. Every working rule in the same file — 100100, 100105, 100108 — uses `alert.signature` with no prefix. The broken four had been written from the output format rather than the input format.
+**They had no `if_sid`.** With no parent, they sat outside the rule tree entirely rather than as children of the Suricata classifier rules. Two independent rules matching the same event is not a tie broken by intent — it is broken by tree traversal order, which is the exact failure mode of Finding 1 repeated in a new place.
 
-**They had no `if_sid`.** With no parent, they sat outside the rule tree entirely rather than as children of the Suricata parent, so even a correct field name would have left them competing as siblings against higher-level rules — the exact failure mode of Finding 1, repeated.
+**The field match was unanchored.** `<field>` defaults to OS_Regex, which matches substrings. `2035465` would also match a hypothetical `12035465`. The correct form pins it:
+
+```xml
+<field name="data.alert.signature_id" type="pcre2">^(2035465|2060503)$</field>
+```
+
+**And the XML was invalid.** The descriptions contained a bare `&`, which must be `&amp;`. The parser tolerated it, and would not necessarily keep tolerating it across an upgrade.
 
 **The evidence was already in the alert stream.** Rule 100203 exists to hold CINS reputation hits at level 0. Those same events were visibly arriving at level 3 from rule 100105. If the suppression had ever matched, the level-3 alerts could not exist. Two contradictory outcomes for one event class, sitting in the same log, for months.
 
@@ -606,7 +612,7 @@ TimeoutStartSec=300
 
 - **Baseline first, tune second.** Suppressing what you *assume* is noise risks suppressing signal; ~36 hours of measured data made every demotion defensible with a number.
 - **Understand the engine, not just the syntax.** The file-order assumption was plausible, produced no errors, and silently failed. The `if_sid` parent/child pattern is Wazuh's actual precedence mechanism.
-- **Write rules against the input format, not the output format.** Four rules referenced `data.alert.signature_id` — the shape the field takes in `alerts.json`, not the name the rule engine sees. Reading your own logs and writing rules from what they look like is a natural mistake and a completely silent one.
+- **A rule outside the tree is a rule you are not controlling.** Four suppression rules were written without `if_sid`, making them top-level siblings of the classifiers they were meant to override. Nothing errors; the outcome just depends on traversal order rather than on your intent. `if_sid` is not a stylistic preference in Wazuh, it is the mechanism.
 - **Pipelines fail silently; count everything.** A million events a day were vanishing with no dashboard symptom at all — only an error log and a `grep -c` exposed it.
 - **Direction is the cheapest triage signal.** The same blocklisted IP means "background radiation" inbound and "possible compromise" outbound.
 - **Alert on absence, not just presence.** Every detection failure in this project manifested as *less* output, never as an error.
