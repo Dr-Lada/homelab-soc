@@ -49,7 +49,7 @@ This placement has consequences for configuration (see *HOME_NET on a pre-NAT ta
 | Hypervisor | Proxmox VE 9.2 on Minisforum MS-A2 (Ryzen 9 8945HX, 16c/32t) |
 | Bridges | `vmbr0` — management, DHCP, internet · `vmbr1` — no IP, promiscuous, MAC learning disabled, mirror feed only |
 | Suricata VM | Debian 13, 2 vCPU, 2 GB RAM, 32 GB disk |
-| Suricata | 7.0.10 (Debian repository package) — 7.x reached EOL July 2026, upgrade to 8.x is tracked in *Next steps* |
+| Suricata | 8.0.7 (Debian backports) — upgraded from 7.0.10 in October 2026 to remediate EOL status |
 | Ruleset | Emerging Threats Open via `suricata-update` (~52,000 signatures, 0 failed) |
 | Encapsulation | PPPoE — Suricata decodes natively, but see *tcpdump on this interface* below |
 
@@ -253,6 +253,28 @@ The diagnostic that mattered was noticing that *every surviving packet was broad
 
 ---
 
+## Incident 3: remediating an EOL engine (Suricata 7 to 8)
+
+Suricata 7.x reached end of life on 9 July 2026. Running an unsupported IDS engine in a security lab is itself a finding, so this was treated as a remediation, not a feature bump. The sensor was upgraded to 8.0.7 via the Debian backports archive.
+
+The risk in a major-version jump is silent: deprecated keywords and moved paths can leave the engine loading zero rules or dropping capture while `systemctl status` reports healthy. The upgrade was therefore gated on validation, not on the package manager exiting cleanly.
+
+### The sequence
+
+1. **Safety net.** A Proxmox VM snapshot and a full `vzdump` backup to the NFS target were taken before touching the engine. Rollback is seconds; disaster recovery is a file.
+2. **Package upgrade.** The custom `suricata.yaml` was preserved by the package manager; the new stock v8 config landed beside it as `suricata.yaml.dpkg-dist` for manual review.
+3. **Configuration reconciliation.** Confirmed `HOME_NET` still resolved to the WAN /32. Only that one line is script-owned; the rest of the config is manually managed and survived intact.
+4. **Engine testing.** Rebuilt the ruleset with `suricata-update`, then tested the whole configuration against the new engine with `suricata -T`: 53,098 rules loaded, 0 failed. None of the documented 7-to-8 breaking changes applied to this configuration.
+5. **Telemetry verification.** Restarted the service and verified capture the only way that counts: the AF_PACKET counters. `kernel_packets` climbed steadily, `poll_data` climbed with it, `kernel_drops` stayed at zero, and `decoder.pkts` tracked `kernel_packets` almost exactly — proving the new engine was natively decoding the PPPoE feed, not just opening a socket.
+
+`systemctl status` and a growing `eve.json` were not accepted as evidence. A blind sensor produces a healthy-looking log; only a climbing packet counter proves capture.
+
+### What remains
+
+Capture is verified. The remaining check is operational: confirming alert volume returns to the tuned baseline of roughly 240–290 alerts/hour over a full 24-hour window, to prove the `threshold.conf` demotions still apply under the new engine.
+
+---
+
 ## Testing whether the sensor is actually capturing
 
 Both incidents above shared a symptom: everything looked healthy. Three checks are commonly used and only one of them works.
@@ -335,7 +357,6 @@ The third item used to read *"`vmbr1` promiscuous and persistent across reboots"
 - **No east-west visibility.** LAN-to-LAN traffic never crosses this tap. Lateral movement and internal reconnaissance are invisible here by design.
 - **Dynamic WAN IP dependency** for `HOME_NET` — automated rather than eliminated. Worst-case blindness is bounded by the check interval.
 - **Encrypted payloads are opaque.** Visibility into TLS traffic is limited to metadata (SNI, JA3-style fingerprints, flow behaviour) — which the ET INFO ruleset already leans on heavily.
-- **Suricata 7.x is end of life** as of July 2026. Running an unsupported version of the sensor is a real finding, not a footnote.
 
 ## Lessons learned
 
@@ -350,7 +371,7 @@ The third item used to read *"`vmbr1` promiscuous and persistent across reboots"
 
 ## Next steps
 
-- Upgrade Suricata 7.0.10 → 8.x and re-validate the tuning afterwards
+- Confirm alert volume returns to the tuned baseline (~240-290/hour) over a full 24-hour window to prove the `threshold.conf` demotions still apply under the Suricata 8 engine
 - Add a fallback IP-lookup source to the `HOME_NET` script so a single provider outage can't stall re-alignment
 - Confirm the mirror duplication previously recorded here is resolved — after the bridge fix, `capture.kernel_packets` and `decoder.pkts` track approximately 1:1 with zero drops, which suggests it was a bridge artifact rather than a switch misconfiguration
 - Periodic `suricata-update` via systemd timer instead of manual runs

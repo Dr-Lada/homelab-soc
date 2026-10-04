@@ -72,7 +72,7 @@ Every document below describes not just *what* was built, but *why* each decisio
 | Document | Core technologies | Objective |
 |---|---|---|
 | [01 — Zero Trust Remote Access](./docs/01-ztna-twingate.md) | Twingate ZTNA, LXC, Debian | Per-resource remote access with zero open inbound ports |
-| [02 — Network IDS](./docs/02-ids-suricata.md) | Suricata 7, port mirroring, Proxmox bridges | Passive inspection of all WAN traffic, wired and wireless |
+| [02 — Network IDS](./docs/02-ids-suricata.md) | Suricata 8, port mirroring, Proxmox bridges | Passive inspection of all WAN traffic, wired and wireless |
 | [03 — SIEM & Alert Triage](./docs/03-siem-wazuh-discord.md) | Wazuh, custom XML rules, Python, Discord webhooks | Baseline measurement, noise suppression, verified alert pipeline |
 | [04 — Redundant DNS & Sync](./docs/04-dns-pihole-nebula.md) | Pi-hole v6, Nebula Sync, REST API, systemd timers | HA local DNS with automated config parity |
 | [05 — Automated Backups](./docs/05-backups-proxmox-nfs.md) | Proxmox vzdump, NFS, Fedora | Disaster recovery for the entire virtualized stack |
