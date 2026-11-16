@@ -56,7 +56,8 @@ Every document below describes not just *what* was built, but *why* each decisio
   │ (backup    │  backups │       │  Also hosts:                     │
   │  target)   │          │       │   ├─ Replica Pi-hole VM          │
   └────────────┘          │       │   ├─ nebula-sync LXC (DNS sync)  │
-                          │       │   └─ twingate-connector LXC      │
+                          │       │   ├─ twingate-connector LXC      │
+                          │       │   └─ dc01 VM (Windows AD lab)    │
                           │       └──────────────▲───────────────────┘
                           │                      │ outbound-only ZTNA
                           │             ┌────────┴────────┐
@@ -79,6 +80,7 @@ Every document below describes not just *what* was built, but *why* each decisio
 | [06 — Endpoint Monitoring](./docs/06-endpoint-monitoring.md) | Wazuh agents, SCA, CIS benchmarks | Host-level telemetry and measured configuration baselines |
 | [07 — Patch Management & Vulnerability Measurement](./docs/07-patch-management.md) | Wazuh vulnerability detection, unattended-upgrades, apt pinning | Automated patching with a measured feedback loop |
 | [08 — Access & Credential Management](./docs/08-access-credential-management.md) | 1Password SSH agent, OpenSSH, access review | No SSH keys at rest, per-use authorization, stale credential revoked |
+| [09 — Windows Active Directory Lab](./docs/09-windows-ad-lab.md) | Windows Server 2025, AD DS, AD-integrated DNS, VirtIO, Proxmox snapshots | A verified Windows domain controller on the hypervisor, the first Windows system in the lab |
 
 ---
 
@@ -95,6 +97,8 @@ Every document below describes not just *what* was built, but *why* each decisio
 * **Zeros in a security dashboard mean one of two things.** A Fedora workstation reported 2,801 packages to inventory and matched zero CVEs — not a clean host, an unmeasured one, because vulnerability feeds are per-distribution. The SIEM server never appeared in its own inventory at all. Both are gaps in the coverage matrix rather than green cells. ([doc 06](./docs/06-endpoint-monitoring.md), [doc 07](./docs/07-patch-management.md))
 * **Nothing in the lab restarted cleanly.** One hypervisor reboot surfaced three independent faults, each the same shape: no guest had start-on-boot configured, the capture interface had never been persisted, and the SIEM package repository had been left enabled so agents drifted ahead of their manager. All three had worked indefinitely and all three would have failed at the first power cut. Fixed, then verified by rebooting rather than by reading the config back — and validated for real when a mains power cut hit days later and everything returned unattended. ([doc 01](./docs/01-ztna-twingate.md), [doc 04](./docs/04-dns-pihole-nebula.md))
 * **An access review found a stale root credential.** Migrating interactive SSH onto an agent-held key forced an inventory of which hosts trusted which keys — and turned up one granting root on the hypervisor, provisioned months earlier for a tool no longer in use, still fully valid. Two other keys on the same host looked equally deletable and turned out to be platform-generated. Revoked with verification between each step; no SSH private keys now sit on disk. ([doc 08](./docs/08-access-credential-management.md))
+* **A snapshot of a busy Windows guest froze it.** A baseline snapshot of the new domain controller, taken from the Proxmox UI while the VM was running, logged a `guest-fsfreeze-thaw` timeout and then `TASK OK`. The snapshot existed, but the guest stopped answering the agent, dropped Remote Desktop and refused both Shutdown and Reboot until a rollback recovered it. The cause is not proven; baseline snapshots are now taken with the VM shut down. ([doc 09](./docs/09-windows-ad-lab.md))
+* **A failing health check can be reporting an older incident.** `dcdiag` failed two tests that read the last 24 hours of event logs. One printed the unexpected shutdown left by that hung snapshot plus a repeating Secure Boot certificate notice; the other did not print its events and is still unexplained, with a full re-run after the window ages out pending. ([doc 09](./docs/09-windows-ad-lab.md))
 * **Validated tuning in production, not just in a test harness.** Archived SIEM alerts show 778 demotion-rule hits in a single day — and revealed a competing IOC ruleset that had been quietly outranking the tuned rules for certain events. ([doc 03](./docs/03-siem-wazuh-discord.md))
 * **Direction-aware alerting policy.** Inbound hits from reputation-listed IPs against a NAT'd WAN port are background radiation (logged quietly at level 3); *outbound* connections to those same IPs would indicate internal compromise and still escalate to level 7+.
 * **Extended monitoring from the network to the endpoints.** Deployed agents across the lab's hosts for authentication, file-integrity, and inventory telemetry, and captured CIS benchmark baselines — then triaged the results rather than chasing the score, because a generic server checklist applied to a specialized appliance produces failures that would be actively harmful to "fix". ([doc 06](./docs/06-endpoint-monitoring.md))
@@ -124,5 +128,6 @@ The second pattern appeared later. **Consolidation creates dependencies that cos
     ├── 05-backups-proxmox-nfs.md
     ├── 06-endpoint-monitoring.md
     ├── 07-patch-management.md
-    └── 08-access-credential-management.md
+    ├── 08-access-credential-management.md
+    └── 09-windows-ad-lab.md
 ```
