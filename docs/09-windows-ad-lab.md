@@ -4,7 +4,7 @@
 
 Everything monitored in this lab so far runs Linux. This project adds the first Windows system: a one-domain-controller Active Directory forest, `lab.internal`, running as a VM on the Proxmox VE node and built from Microsoft's Windows Server 2025 evaluation ISO.
 
-It is a foundation, not a finished project. This stage covers building the domain, verifying it with real checks, and recording the faults hit on the way. Sending the domain controller's logs to the Wazuh SIEM would be the natural next stage and is **not done yet**; the last section is explicit about what is and is not covered.
+It is a foundation, not a finished project. This stage covers building the domain, verifying it with real checks, proving that a backup of it restores, and recording the faults hit on the way. Sending the domain controller's logs to the Wazuh SIEM would be the natural next stage and is **not done yet**; the last section is explicit about what is and is not covered.
 
 ## Environment
 
@@ -84,6 +84,27 @@ Get-ADUser -Filter * -SearchBase "OU=Users,OU=Lab,DC=lab,DC=internal" | Select-O
 Get-ADGroupMember "IT-Staff" | Select-Object Name
 ```
 
+## Scripted user creation
+
+The first accounts were made with a loop pasted into the console. To make that repeatable, [`scripts/New-LabUsers.ps1`](../scripts/New-LabUsers.ps1) reads a CSV file (`GivenName`, `Surname`, `Group`; sample in [`users.sample.csv`](../scripts/users.sample.csv)), creates each user in `OU=Users,OU=Lab`, adds them to the group, and skips anyone who already exists. It supports `-WhatIf`, and the initial password is typed once at a `Read-Host -AsSecureString` prompt, so it is stored in neither the script nor the CSV. Names must use ASCII letters; accented characters were not tested.
+
+Three runs on dc01:
+
+| Run | Result |
+|---|---|
+| `-WhatIf` | One user skipped as existing, three listed as "What if", nothing created |
+| Real run | Three users created, one skipped. `IT-Staff` then had six members. |
+| Second real run | All four rows skipped, so it is safe to run twice |
+
+## File share with group permissions
+
+A share `IT` on `C:\Shares\IT`, limited to the `IT-Staff` group:
+
+- **Share level:** `IT-Staff` and `Administrators` have Full. The folder permissions are the real limit.
+- **Folder level:** inheritance removed. `IT-Staff` has Modify, and `Administrators` and `SYSTEM` have Full Control. No `Users`, `Everyone` or `Authenticated Users` entry exists.
+
+Checked with `Get-SmbShareAccess` and `icacls`. Not tested: access from a client, because the lab has no domain-joined client yet and ordinary users cannot log on to a domain controller. In production a share would live on a member server rather than on the domain controller; this lab has one server.
+
 ## Verification
 
 | Check | Command | Result |
@@ -91,9 +112,38 @@ Get-ADGroupMember "IT-Staff" | Select-Object Name
 | Domain identity | `Get-ADDomain` | `lab.internal`, `LAB`, functional level Windows2025Domain |
 | Internal name resolves | `Resolve-DnsName lab.internal` | A record for the domain controller |
 | External name resolves through the forwarder | `Resolve-DnsName microsoft.com` | A and AAAA answers |
-| Directory health | `dcdiag /q` | Two tests reported failures, both event-log readers (see below); no other test appeared in the output |
+| Directory health | `dcdiag /q` | Two tests reported failures, both event-log readers (see below); no other test appeared in the output. `dcdiag /test:DFSREvent` repeated on 17 Nov, after the old events left the 24-hour window: passed |
+| Backup restores | `Get-ADGroupMember IT-Staff` on a restored copy | The same three users as on the original (see Backup and restore validation) |
+| Scripted user creation | `New-LabUsers.ps1`: dry run, real run, second run | Three created, then every row skipped on the repeat |
+| Share limited to the group | `Get-SmbShareAccess`, `icacls` | Only IT-Staff, Administrators and SYSTEM are listed |
 
 `dcdiag /q` prints failures only, so a test that is absent from the output passed.
+
+## Backup and restore validation
+
+The weekly backup job ([doc 05](./05-backups-proxmox-nfs.md)) covers every guest, so dc01 is included automatically. It had no backup yet, because it was created after the previous Sunday's run. A backup that has never been restored is an assumption, so one was taken and restored.
+
+**Backup mode.** The job uses `snapshot` mode, which freezes a running guest's filesystem through the guest agent, the same mechanism that froze dc01 during the earlier snapshot. For the manual backup, `stop` mode was used instead. It shuts the guest down cleanly, backs it up and starts it again:
+
+```bash
+vzdump 105 --storage <nfs-storage> --mode stop --compress zstd
+```
+
+It took 1 minute 42 seconds for an 80 GiB disk, and the archive is 12.7 GiB because two thirds of the disk was empty. The weekly job was not changed. While it stays in `snapshot` mode, dc01 should be shut down at Sunday 07:00, or be given its own `stop`-mode job.
+
+**Restore.** The original was shut down, the archive was restored as a new VM, and the copy's network was disconnected before its first boot, because a copy keeps the original's name and address:
+
+```bash
+qm shutdown 105
+qmrestore <nfs-storage>:backup/<archive> 205 --storage local-lvm
+qm set 205 --name dc01-restoretest
+```
+
+The restore took 48 seconds.
+
+**Result.** With the network disconnected, the copy looked broken. NTDS, DNS and KDC were running, and SYSVOL and NETLOGON were shared, but the Active Directory PowerShell commands failed with `Server instance not found on the given port`, and Active Directory Users and Computers said the server was not operational. That happened with the AD Web Services service running and with `-Server localhost`. After the network was reconnected, with the original still shut down, `Get-ADGroupMember IT-Staff` listed the same three users as on the original. The most likely cause is that a domain controller cannot find itself by name when its address is not on the network, but that was not tested separately. The copy was then destroyed. The archive on the NFS storage remains.
+
+**A retention surprise.** The job keeps the last 3 backups per VM ID, and VM IDs get reused. The new backup counted an old archive from an unrelated, deleted VM that once had ID 105, and pruned it. The other old archives were removed by hand.
 
 ## What broke
 
@@ -125,20 +175,22 @@ The root cause is not proven. A guest still busy with update servicing during th
 `dcdiag /q` failed two tests. Both read event logs from the last 24 hours, so a failure can be an older incident still inside the window rather than a current fault:
 
 - `SystemLog` printed the events it objected to: the unexpected-shutdown records (event 41 and the "previous system shutdown was unexpected" notice) left by the hung snapshot above, and a Secure Boot certificate notice (event 1801: certificates "updated but not yet applied to the device firmware") that appeared three times in the window. That fully explains this failure, and none of it is a directory fault.
-- `DFSREvent` said there were warning or error events in the DFS Replication log since SYSVOL was shared, and that failing SYSVOL replication can cause Group Policy problems. Unlike `SystemLog`, it did not print the events, so the cause is **not yet known**. An unclean shutdown shortly after promotion is a plausible trigger, and a single domain controller has no replication partner, but that is an expectation rather than a finding.
+- `DFSREvent` said there were warning or error events in the DFS Replication log since SYSVOL was shared, and that failing SYSVOL replication can cause Group Policy problems. Unlike `SystemLog`, it did not print the events, so the log was read directly. It held three problem events, all on 16 Nov between 12:45 and 13:08: two event 1202 (the service could not contact a domain controller to read its configuration) and one event 6016 (it could not update its configuration in Active Directory). The last came one minute after a restart. dc01 started at least three more times after that, following clean shutdowns at 13:21, 13:38 and 13:56, and once more the next morning, and none of those starts logged a DFS Replication problem. The most likely explanation is start-up timing right after promotion. That is an inference from the log, not proof.
 
-Every other test stayed out of the failure output. A cleaner view of directory health is available with `dcdiag /q /skip:SystemLog /skip:DFSREvent`, but only as a stated, temporary exclusion. The full `dcdiag` should be run again once the 24-hour window has aged out, and the DFS Replication log read directly if `DFSREvent` still fails.
+Every other test stayed out of the failure output. A cleaner view of directory health is available with `dcdiag /q /skip:SystemLog /skip:DFSREvent`, but only as a stated, temporary exclusion.
+
+The `DFSREvent` check was repeated on 17 Nov at 13:47, more than 24 hours after the last of the three events (13:08 on 16 Nov), and it passed. That fits the reading that the failure came from the old events inside the test window and not from a current fault. `SystemLog` was not repeated.
 
 ## Operations and security notes
 
 - **Management is Remote Desktop, LAN only.** The Proxmox console cannot copy and paste, which made working in it error-prone. Port 3389 is not forwarded anywhere, in keeping with the lab's no-inbound-ports rule ([doc 01](./01-ztna-twingate.md)).
 - **Secrets stay out of the repository.** The Administrator password, the directory-restore password and the test-user password were typed at prompts and appear in no script or file in this repository. Addresses are omitted from this document.
-- **Clean shutdowns only.** The VM holds the Active Directory database, so it is shut down from inside Windows or with Proxmox's Shutdown, never with Stop.
+- **Clean shutdowns only.** The VM holds the Active Directory database, so it is shut down from inside Windows or with Proxmox's Shutdown, never with Stop. The System log shows the last shutdowns as clean: events 1074 and 6006, with no event 41 or 6008 among the most recent ones.
 - **Snapshot rollback is safe here for a specific reason.** With a single domain controller there is no replication partner, so restoring a snapshot cannot cause the replication faults it would in a multi-DC domain. That stops being true the day a second domain controller is added.
 
 ## Scope and limits
 
-**Built and verified:** the domain, AD-integrated DNS with forwarding to the Pi-hole, the OU, group and user content, with a post-update baseline snapshot.
+**Built and verified:** the domain, AD-integrated DNS with forwarding to the Pi-hole, the OU, group and user content, scripted user creation, a share limited to a group, a post-update baseline snapshot, and a backup that was restored and checked.
 
 **Not built:**
 
