@@ -79,7 +79,7 @@ Every document below describes not just *what* was built, but *why* each decisio
 | [05 — Automated Backups](./docs/05-backups-proxmox-nfs.md) | Proxmox vzdump, NFS, Fedora | Disaster recovery for the entire virtualized stack |
 | [06 — Endpoint Monitoring](./docs/06-endpoint-monitoring.md) | Wazuh agents, SCA, CIS benchmarks | Host-level telemetry and measured configuration baselines |
 | [07 — Patch Management & Vulnerability Measurement](./docs/07-patch-management.md) | Wazuh vulnerability detection, unattended-upgrades, apt pinning | Automated patching with a measured feedback loop |
-| [08 — Access & Credential Management](./docs/08-access-credential-management.md) | 1Password SSH agent, OpenSSH, access review | No SSH keys at rest, per-use authorization, stale credential revoked |
+| [08 — Access & Credential Management](./docs/08-access-credential-management.md) | Proton Pass SSH agent (originally 1Password), OpenSSH, access review | No SSH keys at rest, per-use authorization, stale credential revoked |
 | [09 — Windows Active Directory Lab](./docs/09-windows-ad-lab.md) | Windows Server 2025, AD DS, AD-integrated DNS, PowerShell, Proxmox vzdump and snapshots | A Windows domain controller that is built, verified, scripted and proven restorable from backup |
 
 ---
@@ -121,6 +121,9 @@ The second pattern appeared later. **Consolidation creates dependencies that cos
 ```
 .
 ├── README.md
+├── scripts/
+│   ├── New-LabUsers.ps1
+│   └── users.sample.csv
 └── docs/
     ├── 01-ztna-twingate.md
     ├── 02-ids-suricata.md

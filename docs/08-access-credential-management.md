@@ -1,4 +1,6 @@
-# 08 — Access & Credential Management (1Password SSH Agent)
+# 08 — Access & Credential Management (SSH Agent: 1Password, then Proton Pass)
+
+> **Update, November 2026.** Interactive SSH has since moved from the 1Password SSH agent to the **Proton Pass SSH agent**. The sections below record the original migration and access review as they happened; [the last section](#update-november-2026-moving-to-proton-pass) covers the move to Proton Pass and what was checked.
 
 ## Overview
 
@@ -200,3 +202,24 @@ Personal access tokens are long-lived bearer credentials that live in a config f
 - **"No credentials on disk" cannot be an absolute rule.** Unattended automation needs a credential that works without a human. The right response is to scope it tightly — a forced command, a single destination — and document it, not to pretend it can be eliminated.
 - **A convenience feature is also a security control.** Per-use authorization only means something if the lock timeout is short enough to matter. Enabling the agent moved the trust boundary rather than removing it, and the new boundary is a setting.
 - **Fingerprints are safe to share; private keys never are.** Knowing which of the three is which is basic, and it is the difference between being able to ask for help and being unable to.
+
+## Update, November 2026: moving to Proton Pass
+
+The rest of the workstation's accounts moved to Proton, so SSH followed: the keys now live in **Proton Pass** and are served by its SSH agent, which is switched on in the desktop app (Settings → General → *Use Proton Pass as SSH agent*, which generates the shell setup command). The security model is the same as before: the private key stays inside the vault, clients authenticate through the agent, and unlocking the vault is what unlocks signing.
+
+The design decisions above carry over unchanged: one key per trust domain, `Host *` last in `~/.ssh/config`, the forced-command backup key staying file-based, and the Proxmox console as the emergency path.
+
+### A second migration is a second access review
+
+Swapping one agent for another leaves the old agent's public keys in every `authorized_keys` file unless someone removes them, so this move repeats the review from the first migration. A public key whose private half sits in an app you no longer use is the same finding as the July tooling key: access that outlived its purpose.
+
+The check compares fingerprints, which are safe to print, on both ends: what the agent offers on the workstation (`ssh-add -l`) against what each host trusts (`ssh-keygen -lf` on its `authorized_keys`). Every host key must be either a current Proton Pass key or one of the documented exceptions (`root@pve`, the backup shutdown key).
+
+### Verification
+
+- [ ] Proton Pass agent active: `ssh-add -l` on the workstation lists the lab and GitHub keys
+- [ ] No reference to the 1Password socket left in `~/.ssh/config`
+- [ ] Fingerprints on pve, suricata, pihole and wazuh match only Proton Pass keys or the documented exceptions; no 1Password-era key left
+- [ ] Every host reconnected through the Proton Pass agent after the old keys were removed
+- [ ] GitHub push works through the Proton Pass key
+- [ ] Review the Proton Pass auto-lock timeout, since SSH access is now bound to it (the same open question as with 1Password)
