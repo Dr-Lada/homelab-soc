@@ -113,6 +113,26 @@ The workspace pricing page recommends *pay-as-you-go*. That is the workspace's b
 
 Only events that happen after the diagnostic setting is saved reach the workspace. Earlier sign-ins stay in Entra's own log and are never exported, so test sign-ins were made after saving it.
 
+### First query: proving the pipeline
+
+Saving a diagnostic setting proves nothing about delivery, so the pipeline was tested the only way that counts, by querying the workspace for real events:
+
+```kusto
+SigninLogs
+| project TimeGenerated, UserPrincipalName, ResultType, ResultDescription, AppDisplayName
+| order by TimeGenerated desc
+```
+
+Three rows came back, all to the Azure portal:
+
+| Order | Account | ResultType | Meaning |
+|---|---|---|---|
+| 1 | admin | 0 | Successful sign-in |
+| 2 | alice | 50055 | *The password is expired* |
+| 3 | alice | 0 | Successful sign-in, a few minutes later |
+
+The middle row is worth reading closely. Error 50055 looks like a failure, but it is the first-sign-in password change: a user created with a temporary password is treated as having an expired one. Followed minutes later by a success from the same user, it is ordinary onboarding, not an attack. Read without that context, a rule counting failed sign-ins would flag every new starter on their first day. Knowing what a result code means in the life of an account is part of tuning a detection, the same lesson as the Suricata noise baseline in [doc 03](./03-siem-wazuh-discord.md).
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
@@ -135,7 +155,7 @@ Only events that happen after the diagnostic setting is saved reach the workspac
 - [x] Three test users created; first sign-in enforced password change and MFA
 - [x] Licences assigned through the `lab-users` group
 - [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
-- [ ] Sign-in events confirmed arriving in `law-lab` with a KQL query
+- [x] Sign-in events confirmed arriving in `law-lab` with a KQL query
 - [ ] Sentinel enabled on the workspace
 - [ ] KQL queries written and tested
 - [ ] Billable resources deleted before the credit end date
