@@ -39,6 +39,18 @@ The second factor is a TOTP code stored in the password manager alongside the ac
 
 Security defaults and Conditional Access cannot be enabled at the same time. Switching security defaults off is therefore the *last* step of the Conditional Access rollout, after replacement policies exist, so the tenant is never left without MFA.
 
+### Break-glass account
+
+A second Global Administrator, `breakglass`, exists only for recovery. Conditional Access can lock every administrator out of a tenant if a policy is wrong, and the break-glass account is the one that every policy will exclude, so there is always a way back in.
+
+- Generated long random password, stored separately from the main admin's credentials
+- Its own MFA registration, enforced by security defaults on first sign-in
+- Usage location and a P2 licence set at creation, so it is protected the same way as the main admin
+- Tested once: signed in from a separate browser session, MFA registered, Global Administrator role confirmed, then signed out
+- Not used for daily work
+
+Known limitation: in a lab run by one person, both admin accounts' credentials sit with the same person and the same password manager. Separating them across devices is the improvement, and the reason it matters is written down here rather than assumed.
+
 ## The P2 trial: reading the payment before clicking
 
 Activating the Entra ID P2 trial required a payment method, with a total of €0.00.
@@ -61,7 +73,6 @@ Users synchronised from `dc01` will arrive without a usage location in the same 
 
 ## Not done yet
 
-- **Break-glass account:** a second Global Administrator with a long random password and separate MFA, excluded from Conditional Access, used only for recovery
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
 - **Conditional Access:** policies created in report-only mode, evaluated, then enabled; security defaults switched off last
 - **Sign-in logs in Sentinel:** Log Analytics workspace, Microsoft Sentinel in the Defender portal, Entra diagnostic settings
@@ -75,7 +86,7 @@ Users synchronised from `dc01` will arrive without a usage location in the same 
 - [x] Tenant-native Global Administrator created, MFA registered under security defaults
 - [x] Entra ID P2 trial active (P1 and P2 entitlements of 100 each), confirmed not to auto-convert
 - [x] P2 licence assigned to the admin account after setting its usage location
-- [ ] Break-glass account created and tested
+- [x] Break-glass account created, MFA registered, role confirmed and sign-in tested
 - [ ] Cloud Sync from `dc01` working
 - [ ] Conditional Access in report-only, then enforced
 - [ ] Sign-in logs arriving in Sentinel
