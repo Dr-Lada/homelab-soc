@@ -1,0 +1,83 @@
+# 10 — Cloud Identity with Microsoft Entra ID (draft, in progress)
+
+> **Status: draft.** This document is written as the work happens. Sections marked *Not done yet* describe the plan, not results.
+
+## Overview
+
+[Doc 09](./09-windows-ad-lab.md) built an on-premises Active Directory domain and stopped at the cloud: hybrid identity and Conditional Access need a Microsoft Entra ID P1 or P2 licence, and every trial route checked at the time required payment details.
+
+This project picks up there. It connects the lab to a Microsoft Entra ID tenant, and the goal is the identity work that Microsoft-stack employers ask for: hybrid identity from the lab domain, Conditional Access rolled out safely, and sign-in logs queried with KQL in Microsoft Sentinel.
+
+## Environment
+
+| Component | Details |
+|---|---|
+| Cloud subscription | Azure free account: 30 days of credit, spending limit left on |
+| Identity licence | Microsoft Entra ID P2 trial: 100 licences, 30 days |
+| On-premises source | `dc01`, the `lab.internal` domain controller from doc 09 |
+| Admin identity | A tenant-native Global Administrator account, separate from the personal Microsoft account used to sign up |
+
+## Cost controls before anything else
+
+A cloud lab that runs on a time-limited credit needs its limits set before the first resource exists, not after the first surprise.
+
+- **Budget alert on the subscription**, with actual and forecasted cost alerts. A budget only sends notifications; it never stops a resource.
+- **Spending limit left on.** On the free account, the spending limit is what actually stops charges. Removing it is what "upgrade to pay-as-you-go" means, so the portal's repeated upgrade prompt is deliberately ignored. When the credit expires, the subscription stops instead of billing the card.
+- **A hard end date.** All billable work (Log Analytics and Sentinel) has to finish before the credit expires.
+
+## Tenant administration
+
+### A tenant-native admin account
+
+The tenant was created by signing up with a personal Microsoft account. That account works, but it is an outside identity attached to the tenant rather than a user that belongs to it. A dedicated Global Administrator account was created inside the tenant for the lab work, so administrative actions are logged against a proper tenant identity.
+
+### MFA under security defaults
+
+The first sign-in of the new admin stopped at *Action Required*: **security defaults**, Microsoft's baseline protection for new tenants, require every account to register multifactor authentication.
+
+The second factor is a TOTP code stored in the password manager alongside the account's password. That is a deliberate trade-off: anyone who gets into the vault holds both factors. It is acceptable for a lab administrator. A hardware security key (FIDO2 passkey) is the planned stronger method, and it is the kind Conditional Access can require for administrators.
+
+Security defaults and Conditional Access cannot be enabled at the same time. Switching security defaults off is therefore the *last* step of the Conditional Access rollout, after replacement policies exist, so the tenant is never left without MFA.
+
+## The P2 trial: reading the payment before clicking
+
+Activating the Entra ID P2 trial required a payment method, with a total of €0.00.
+
+The first attempt used a single-use virtual card, which had worked for the Azure free account sign-up. The card provider declined it with the reason *recurring payments are not supported*. Microsoft had submitted the €0.00 authorisation as a recurring (subscription) payment, not a one-off check.
+
+Because of that, the next question was whether the trial converts to a paid subscription by itself. The trial page in the Entra admin center answers it: 100 licences for 30 days, and "if you wish to upgrade to a paid version, you will need to purchase Microsoft Entra ID P2." No automatic conversion. A dedicated, revocable virtual card was used to activate it, and that card is deleted once the trial is confirmed.
+
+### Licence assignment needs a usage location
+
+Assigning the first P2 licence failed:
+
+```text
+License assignment cannot be done for user with invalid usage location.
+```
+
+Microsoft licences are tied to a country, and users created in the portal have no usage location by default. Setting it to Croatia on the user and assigning again worked: 1 of 100 licences assigned.
+
+Users synchronised from `dc01` will arrive without a usage location in the same way, so this is a problem to solve during synchronisation rather than one user at a time.
+
+## Not done yet
+
+- **Break-glass account:** a second Global Administrator with a long random password and separate MFA, excluded from Conditional Access, used only for recovery
+- **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
+- **Conditional Access:** policies created in report-only mode, evaluated, then enabled; security defaults switched off last
+- **Sign-in logs in Sentinel:** Log Analytics workspace, Microsoft Sentinel in the Defender portal, Entra diagnostic settings
+- **KQL detections:** failed sign-ins, success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
+- **Clean-up:** billable resources removed before the credit expires
+
+## Verification
+
+- [x] Budget alert created before any resource
+- [x] Spending limit left on; no upgrade to pay-as-you-go
+- [x] Tenant-native Global Administrator created, MFA registered under security defaults
+- [x] Entra ID P2 trial active (P1 and P2 entitlements of 100 each), confirmed not to auto-convert
+- [x] P2 licence assigned to the admin account after setting its usage location
+- [ ] Break-glass account created and tested
+- [ ] Cloud Sync from `dc01` working
+- [ ] Conditional Access in report-only, then enforced
+- [ ] Sign-in logs arriving in Sentinel
+- [ ] KQL queries written and tested
+- [ ] Billable resources deleted before the credit end date
