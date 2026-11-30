@@ -51,6 +51,27 @@ A second Global Administrator, `breakglass`, exists only for recovery. Condition
 
 Known limitation: in a lab run by one person, both admin accounts' credentials sit with the same person and the same password manager. Separating them across devices is the improvement, and the reason it matters is written down here rather than assumed.
 
+## Two permission systems, and just-in-time access
+
+The tenant admin, a Global Administrator, could not see the Azure subscription at all: "No available items". That is by design. Microsoft cloud permissions are two separate systems:
+
+| System | Controls | Example roles |
+|---|---|---|
+| Microsoft Entra roles | The directory: users, groups, licences, policies | Global Administrator |
+| Azure role-based access control (RBAC) | Azure resources: subscriptions, workspaces, VMs | Owner, Contributor |
+
+The personal account that created the subscription is its Owner. The tenant admin needed its own Azure role, so it was given **Contributor** on the subscription: enough to create and delete resources, but not to grant access to anyone else, which only Owner can. Least privilege, applied.
+
+A broader shortcut exists: a Global Administrator can switch on *access management for Azure resources* and give itself rights over every subscription in the tenant. It is a legitimate recovery feature and was not used. It is also a step an attacker who takes over a Global Administrator would use, which makes it something to detect in the audit log rather than a convenience.
+
+### The role arrived as eligible, not active
+
+After the assignment, the admin still saw no subscription. The subscription's role assignment list showed why: the state was **Eligible, time-bound**, not Active. With Entra ID P2 in the tenant, the assignment had been made through **Privileged Identity Management (PIM)**. An eligible role grants nothing until it is activated.
+
+Activation is done by the admin in PIM (My roles, Azure resources, Eligible assignments, Activate), with a duration and a written justification, and it can require MFA. The first attempt did not take effect; repeating the activation step by step did, and the role then appeared under Active assignments with an end time.
+
+The eligible assignment was kept rather than replaced with a permanent one. The lab admin now has no standing access to Azure: access is requested when needed, comes with a logged reason, and expires on its own. When the portal shows no subscriptions at the start of a session, the cause is an expired activation, not a fault.
+
 ## The P2 trial: reading the payment before clicking
 
 Activating the Entra ID P2 trial required a payment method, with a total of €0.00.
@@ -87,6 +108,7 @@ Users synchronised from `dc01` will arrive without a usage location in the same 
 - [x] Entra ID P2 trial active (P1 and P2 entitlements of 100 each), confirmed not to auto-convert
 - [x] P2 licence assigned to the admin account after setting its usage location
 - [x] Break-glass account created, MFA registered, role confirmed and sign-in tested
+- [x] Tenant admin given Contributor on the subscription as a PIM-eligible role; activation tested
 - [ ] Cloud Sync from `dc01` working
 - [ ] Conditional Access in report-only, then enforced
 - [ ] Sign-in logs arriving in Sentinel
