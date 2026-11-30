@@ -371,9 +371,9 @@ It is worth naming the pattern rather than just the task: **this is the third su
 - [x] Storage host firewall narrowed — the distribution's default open high-port range removed
 - [x] **Three consecutive weekly runs verified against the storage itself**, not the task log — every guest present in all three generations, sizes consistent
 - [x] Guest start-on-boot configured and **verified by rebooting the host**, not by reading the config
-- [ ] One clean end-to-end scheduled run with wake, backup, *and* shutdown all firing unattended
+- [x] **End-to-end scheduled runs with wake, backup *and* shutdown all firing unattended** — the desktop now powers itself off after every weekly run (confirmed November 2026)
 - [ ] Backup job failure alerting — currently silent, see *Known gap* above
-- [ ] Full VM restore test (only an LXC has been restored so far)
+- [x] **Full VM restore test** — the Windows domain controller VM was backed up, restored as an isolated copy, booted and its directory content verified ([doc 09](./09-windows-ad-lab.md)). Limit: that archive was a manual `stop`-mode backup, not one from the weekly `snapshot`-mode job
 
 ## Lessons learned
 
@@ -392,7 +392,6 @@ It is worth naming the pattern rather than just the task: **this is the third su
 ## Next steps
 
 - Add failure alerting for the backup job (Proxmox notification webhook → the existing Discord pipeline)
-- Confirm one clean scheduled run with all three legs (wake, backup, shutdown) firing unattended
-- Extend the restore test to a full VM, not just an LXC
+- Restore a Linux VM from a weekly `snapshot`-mode archive, to test the exact path the scheduled job produces
 - Watch archive growth against the `keep-last=3` retention ceiling
 - Revisit dedicated NAS hardware once storage needs outgrow the desktop
