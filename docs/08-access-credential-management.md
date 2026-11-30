@@ -215,11 +215,37 @@ Swapping one agent for another leaves the old agent's public keys in every `auth
 
 The check compares fingerprints, which are safe to print, on both ends: what the agent offers on the workstation (`ssh-add -l`) against what each host trusts (`ssh-keygen -lf` on its `authorized_keys`). Every host key must be either a current Proton Pass key or one of the documented exceptions (`root@pve`, the backup shutdown key).
 
+### A false negative on the first check
+
+The first `ssh-add -l` on the workstation answered `The agent has no identities`. That looked like a broken migration and was not one. `ssh` takes its agent from `IdentityAgent` in `~/.ssh/config`, which points at the Proton Pass socket; `ssh-add` ignores the config file and asks whichever agent `SSH_AUTH_SOCK` names, which was a different one. Pointing it at the right socket for that one command gave the real answer:
+
+```bash
+SSH_AUTH_SOCK=$HOME/.ssh/proton-pass-ssh-agent.sock ssh-add -l
+```
+
+Two ED25519 keys: the lab key and the GitHub key. It is the same lesson as an empty `grep`: before reading "nothing" as an answer, check that the tool was asking the right place.
+
+### Where the backup key actually lives
+
+The first access review counted the backup shutdown key on the hypervisor; this review did not find it in pve's `authorized_keys`, and that is correct. The hypervisor *starts* that connection, so what it needs is the private key file (`/root/.ssh/backup_shutdown`), which is still present. The side that must trust the key is the backup target, and its `/root/.ssh/authorized_keys` holds exactly that one forced-command entry, as [doc 05](./05-backups-proxmox-nfs.md) describes. The desktop user account has no `authorized_keys` at all, because nothing logs in to it.
+
+### Result
+
+| Host | Trusted keys | Verdict |
+|---|---|---|
+| pve | `root@pve` (RSA), lab key (ED25519) | Platform key plus the Proton Pass lab key |
+| suricata, wazuh, pihole | Lab key (ED25519) | Proton Pass lab key only |
+| Backup target (root) | `proxmox-backup-shutdown` (ED25519, forced command) | The documented automation exception |
+
+Every lab key matched the fingerprint of the lab key held in Proton Pass. No 1Password-era key remained.
+
+**The lock timeout is the real control.** Because unlocking the vault unlocks signing, SSH access to every lab host is only as tight as the Proton Pass auto-lock. It is 10 minutes, the default, and was kept after review: short enough that an unattended workstation soon stops offering the key, long enough that a working session is not interrupted by constant re-unlocking. The 1Password version of this question was left open; this time it has an answer.
+
 ### Verification
 
-- [ ] Proton Pass agent active: `ssh-add -l` on the workstation lists the lab and GitHub keys
-- [ ] No reference to the 1Password socket left in `~/.ssh/config`
-- [ ] Fingerprints on pve, suricata, pihole and wazuh match only Proton Pass keys or the documented exceptions; no 1Password-era key left
-- [ ] Every host reconnected through the Proton Pass agent after the old keys were removed
-- [ ] GitHub push works through the Proton Pass key
-- [ ] Review the Proton Pass auto-lock timeout, since SSH access is now bound to it (the same open question as with 1Password)
+- [x] Proton Pass agent active: `ssh-add -l` against its socket lists two keys, the lab key and the GitHub key
+- [x] `~/.ssh/config` points `IdentityAgent` at the Proton Pass socket; no 1Password reference left
+- [x] Fingerprints on pve, suricata, wazuh and pihole match the Proton Pass lab key or a documented exception; no 1Password-era key left
+- [x] Backup automation key: private half still on pve, public half trusted only by root on the backup target
+- [x] GitHub key held in the Proton Pass agent and used for pushes from the workstation
+- [x] Proton Pass auto-lock reviewed: 10 minutes (the default), kept deliberately
