@@ -92,11 +92,32 @@ Microsoft licences are tied to a country, and users created in the portal have n
 
 Users synchronised from `dc01` will arrive without a usage location in the same way, so this is a problem to solve during synchronisation rather than one user at a time.
 
+## Test users and group-based licensing
+
+Three cloud-only test users (`alice`, `bob`, `carol`) stand in for ordinary staff: no admin roles, usage location set at creation. Their sign-in names are user principal names in the tenant's `onmicrosoft.com` domain. They look like email addresses, but these users have no mailbox, which is why the directory's Mail field stays empty.
+
+The first sign-in as `alice` required a password change (the admin only ever knew a temporary one) and MFA registration, enforced by security defaults for ordinary users as well as administrators.
+
+Licences are assigned through a security group, `lab-users`, rather than user by user: every member receives Entra ID P2 automatically, and the same group will be the target of Conditional Access. This is also the answer to the usage-location problem at scale, together with setting usage location during synchronisation.
+
+## Sign-in logs into Log Analytics
+
+| Component | Setting |
+|---|---|
+| Resource group | `rg-lab`, tagged with its project and a delete-by date |
+| Workspace | `law-lab`, an EU region, pay-as-you-go per GB |
+| Daily cap | Set, so a mistake cannot use the credit overnight |
+| Diagnostic setting | `entra-to-law`: AuditLogs, SignInLogs, NonInteractiveUserSignInLogs, ServicePrincipalSignInLogs, RiskyUsers, UserRiskEvents |
+
+The workspace pricing page recommends *pay-as-you-go*. That is the workspace's billing tier (per GB ingested), not the subscription upgrade of the same name; the commitment tiers start at 100 GB a day and make no sense for a lab sending megabytes.
+
+Only events that happen after the diagnostic setting is saved reach the workspace. Earlier sign-ins stay in Entra's own log and are never exported, so test sign-ins were made after saving it.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
 - **Conditional Access:** policies created in report-only mode, evaluated, then enabled; security defaults switched off last
-- **Sign-in logs in Sentinel:** Log Analytics workspace, Microsoft Sentinel in the Defender portal, Entra diagnostic settings
+- **Sentinel:** Microsoft Sentinel on `law-lab`, in the Defender portal
 - **KQL detections:** failed sign-ins, success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
 
@@ -111,6 +132,10 @@ Users synchronised from `dc01` will arrive without a usage location in the same 
 - [x] Tenant admin given Contributor on the subscription as a PIM-eligible role; activation tested
 - [ ] Cloud Sync from `dc01` working
 - [ ] Conditional Access in report-only, then enforced
-- [ ] Sign-in logs arriving in Sentinel
+- [x] Three test users created; first sign-in enforced password change and MFA
+- [x] Licences assigned through the `lab-users` group
+- [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
+- [ ] Sign-in events confirmed arriving in `law-lab` with a KQL query
+- [ ] Sentinel enabled on the workspace
 - [ ] KQL queries written and tested
 - [ ] Billable resources deleted before the credit end date
