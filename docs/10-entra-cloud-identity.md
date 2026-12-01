@@ -133,10 +133,38 @@ Three rows came back, all to the Azure portal:
 
 The middle row is worth reading closely. Error 50055 looks like a failure, but it is the first-sign-in password change: a user created with a temporary password is treated as having an expired one. Followed minutes later by a success from the same user, it is ordinary onboarding, not an attack. Read without that context, a rule counting failed sign-ins would flag every new starter on their first day. Knowing what a result code means in the life of an account is part of tuning a detection, the same lesson as the Suricata noise baseline in [doc 03](./03-siem-wazuh-discord.md).
 
+## Conditional Access: design before build
+
+The first policy was designed on paper before anything was clicked. A Conditional Access policy answers six questions:
+
+| Question | Decision | Reason |
+|---|---|---|
+| Name | `CA001-Require-MFA-lab-users` | A numbered pattern keeps a growing policy list readable |
+| Include | The `lab-users` group | A narrow first target: a mistake affects three test users, not the tenant |
+| Exclude | `breakglass` | The recovery account is excluded from every policy, so a faulty policy can never lock out the last way in |
+| Target resources | All resources | Start closed and exclude a specific app if it breaks, rather than listing apps and leaving every new one unprotected |
+| Grant | Grant access, require MFA | The control this policy exists to enforce |
+| State | Report-only | Every sign-in is evaluated and logged, nothing is enforced, until the effect has been checked |
+
+### Why the main admin is not excluded
+
+The first draft of this design excluded the main admin account instead of the break-glass account, on the reasoning that administrators get stronger protection elsewhere. The goal was right and the method was wrong.
+
+Conditional Access policies stack: when several apply to one sign-in, all of their requirements must be met. The production design for administrators is a second policy, not an exclusion:
+
+| Policy | Who | Requires | Excludes |
+|---|---|---|---|
+| CA001 | Users (here `lab-users`, in production all users) | Any MFA | `breakglass` |
+| CA002 (designed, not built in this lab) | The Global Administrator **role** | Phishing-resistant MFA (a FIDO2 security key or passkey) | `breakglass` |
+
+A hardware key satisfies both policies at once, so nothing conflicts. Keeping the admin inside CA001 is the safety net: if CA002 were ever disabled or misconfigured, the admin would still need MFA. Excluding the admin from CA001 would have left the most powerful account with no MFA requirement the moment CA002 failed. CA002 targets the role rather than a named user, so anyone who becomes a Global Administrator later is covered automatically, and its key must be registered before the policy is enforced.
+
+The break-glass account stays protected in a different way: a long random password, its own MFA, no daily use, and an alert on every sign-in.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
-- **Conditional Access:** policies created in report-only mode, evaluated, then enabled; security defaults switched off last
+- **Conditional Access:** report-only results checked in the sign-in logs, then CA001 enabled; security defaults switched off last
 - **Sentinel:** Microsoft Sentinel on `law-lab`, in the Defender portal
 - **KQL detections:** failed sign-ins, success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
@@ -151,7 +179,9 @@ The middle row is worth reading closely. Error 50055 looks like a failure, but i
 - [x] Break-glass account created, MFA registered, role confirmed and sign-in tested
 - [x] Tenant admin given Contributor on the subscription as a PIM-eligible role; activation tested
 - [ ] Cloud Sync from `dc01` working
-- [ ] Conditional Access in report-only, then enforced
+- [x] CA001 designed and created in report-only mode, break-glass excluded
+- [ ] CA001 report-only results checked in the sign-in logs
+- [ ] CA001 enforced, security defaults switched off
 - [x] Three test users created; first sign-in enforced password change and MFA
 - [x] Licences assigned through the `lab-users` group
 - [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
