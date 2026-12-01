@@ -191,6 +191,34 @@ Three findings come out of this:
 - **Report-only policies are evaluated while security defaults is still on.** The expectation before testing was that they might not be evaluated at all. The data showed otherwise, which means a rollout can be measured first and security defaults switched off afterwards.
 - **One prediction was wrong, for a useful reason.** `alice` was expected to show success because she had registered MFA. She had registered it, but had not *performed* it on this sign-in. Registered and performed are different things, and only the second satisfies a policy.
 
+### Gap analysis before switching off security defaults
+
+Turning security defaults off removes everything it did, not only what CA001 replaces. Security defaults gave three protections:
+
+| Security defaults protection | Replaced by |
+|---|---|
+| MFA registration and challenges for users | CA001 (`lab-users` here, all users in production) |
+| MFA on every administrator sign-in | **CA002-Require-MFA-admins**: targets the Global Administrator *role*, not a named user |
+| Blocking legacy authentication, which cannot perform MFA at all | **CA003-Block-legacy-auth**: all users, client apps limited to Exchange ActiveSync and other clients, block access |
+
+CA001 alone would have left the main admin able to sign in with a password only, the moment security defaults went off. CA003 is the first policy aimed at *all users*; the client-app condition is what stops "block all users, all resources" from blocking everyone.
+
+All three policies exclude only `breakglass`. The break-glass account still meets MFA at Microsoft's admin portals, which Microsoft now requires for every account regardless of tenant policy, and is covered by its own sign-in alert.
+
+### What If before enforcement
+
+The What If tool evaluates policies against a simulated sign-in instantly, without waiting for logs. Predictions were made first, then checked:
+
+| Test | User | Client app | Policies that apply |
+|---|---|---|---|
+| 1 | alice | Browser | CA001 |
+| 2 | alice | Other clients (legacy) | CA001 and CA003; the block wins |
+| 3 | admin | Browser | CA002 |
+| 4 | breakglass | Browser | None |
+| 5 | breakglass | Other clients | None |
+
+Tests 4 and 5 are the ones that matter most before enforcement: whatever goes wrong with the policies, the recovery account is never affected. When several policies apply, every requirement has to be met and a block always wins, which is why test 2 ends in a block even though CA001 alone would grant access after MFA.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
@@ -211,7 +239,9 @@ Three findings come out of this:
 - [ ] Cloud Sync from `dc01` working
 - [x] CA001 designed and created in report-only mode, break-glass excluded
 - [x] CA001 report-only results checked in the sign-in logs (`alice` interrupted, admin not applied)
-- [ ] CA001 enforced, security defaults switched off
+- [x] Gap analysis done: CA002 (admins) and CA003 (legacy auth) created in report-only
+- [x] What If: all five scenarios matched predictions; break-glass unaffected by every policy
+- [ ] CA001–CA003 enforced, security defaults switched off
 - [x] Three test users created; first sign-in enforced password change and MFA
 - [x] Licences assigned through the `lab-users` group
 - [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
