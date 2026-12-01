@@ -81,6 +81,7 @@ Every document below describes not just *what* was built, but *why* each decisio
 | [07 — Patch Management & Vulnerability Measurement](./docs/07-patch-management.md) | Wazuh vulnerability detection, unattended-upgrades, apt pinning | Automated patching with a measured feedback loop |
 | [08 — Access & Credential Management](./docs/08-access-credential-management.md) | Proton Pass SSH agent (originally 1Password), OpenSSH, access review | No SSH keys at rest, per-use authorization, stale credential revoked |
 | [09 — Windows Active Directory Lab](./docs/09-windows-ad-lab.md) | Windows Server 2025, AD DS, AD-integrated DNS, PowerShell, Proxmox vzdump and snapshots | A Windows domain controller that is built, verified, scripted and proven restorable from backup |
+| [10 — Cloud Identity with Entra ID](./docs/10-entra-cloud-identity.md) *(work in progress)* | Microsoft Entra ID P2, Conditional Access, PIM, Azure RBAC, Log Analytics, KQL | Tenant administration and Conditional Access rolled out safely, measured with sign-in logs before enforcement |
 
 ---
 
@@ -133,5 +134,6 @@ The second pattern appeared later. **Consolidation creates dependencies that cos
     ├── 06-endpoint-monitoring.md
     ├── 07-patch-management.md
     ├── 08-access-credential-management.md
-    └── 09-windows-ad-lab.md
+    ├── 09-windows-ad-lab.md
+    └── 10-entra-cloud-identity.md
 ```

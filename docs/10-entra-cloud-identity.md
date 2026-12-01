@@ -1,0 +1,261 @@
+# 10 — Cloud Identity with Microsoft Entra ID (work in progress)
+
+> **Status: work in progress, last updated 1 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
+
+## Overview
+
+[Doc 09](./09-windows-ad-lab.md) built an on-premises Active Directory domain and stopped at the cloud: hybrid identity and Conditional Access need a Microsoft Entra ID P1 or P2 licence, and every trial route checked at the time required payment details.
+
+This project picks up there. It connects the lab to a Microsoft Entra ID tenant, and the goal is the identity work that Microsoft-stack employers ask for: hybrid identity from the lab domain, Conditional Access rolled out safely, and sign-in logs queried with KQL in Microsoft Sentinel.
+
+## Environment
+
+| Component | Details |
+|---|---|
+| Cloud subscription | Azure free account: 30 days of credit, spending limit left on |
+| Identity licence | Microsoft Entra ID P2 trial: 100 licences, 30 days |
+| On-premises source | `dc01`, the `lab.internal` domain controller from doc 09 |
+| Admin identity | A tenant-native Global Administrator account, separate from the personal Microsoft account used to sign up |
+
+## Cost controls before anything else
+
+A cloud lab that runs on a time-limited credit needs its limits set before the first resource exists, not after the first surprise.
+
+- **Budget alert on the subscription**, with actual and forecasted cost alerts. A budget only sends notifications; it never stops a resource.
+- **Spending limit left on.** On the free account, the spending limit is what actually stops charges. Removing it is what "upgrade to pay-as-you-go" means, so the portal's repeated upgrade prompt is deliberately ignored. When the credit expires, the subscription stops instead of billing the card.
+- **A hard end date.** All billable work (Log Analytics and Sentinel) has to finish before the credit expires.
+
+## Tenant administration
+
+### A tenant-native admin account
+
+The tenant was created by signing up with a personal Microsoft account. That account works, but it is an outside identity attached to the tenant rather than a user that belongs to it. A dedicated Global Administrator account was created inside the tenant for the lab work, so administrative actions are logged against a proper tenant identity.
+
+### MFA under security defaults
+
+The first sign-in of the new admin stopped at *Action Required*: **security defaults**, Microsoft's baseline protection for new tenants, require every account to register multifactor authentication.
+
+The second factor is a TOTP code stored in the password manager alongside the account's password. That is a deliberate trade-off: anyone who gets into the vault holds both factors. It is acceptable for a lab administrator. A hardware security key (FIDO2 passkey) is the planned stronger method, and it is the kind Conditional Access can require for administrators.
+
+Security defaults and Conditional Access cannot be enabled at the same time. Switching security defaults off is therefore the *last* step of the Conditional Access rollout, after replacement policies exist, so the tenant is never left without MFA.
+
+### Break-glass account
+
+A second Global Administrator, `breakglass`, exists only for recovery. Conditional Access can lock every administrator out of a tenant if a policy is wrong, and the break-glass account is the one that every policy will exclude, so there is always a way back in.
+
+- Generated long random password, stored separately from the main admin's credentials
+- Its own MFA registration, enforced by security defaults on first sign-in
+- Usage location and a P2 licence set at creation, so it is protected the same way as the main admin
+- Tested once: signed in from a separate browser session, MFA registered, Global Administrator role confirmed, then signed out
+- Not used for daily work
+
+Known limitation: in a lab run by one person, both admin accounts' credentials sit with the same person and the same password manager. Separating them across devices is the improvement, and the reason it matters is written down here rather than assumed.
+
+## Two permission systems, and just-in-time access
+
+The tenant admin, a Global Administrator, could not see the Azure subscription at all: "No available items". That is by design. Microsoft cloud permissions are two separate systems:
+
+| System | Controls | Example roles |
+|---|---|---|
+| Microsoft Entra roles | The directory: users, groups, licences, policies | Global Administrator |
+| Azure role-based access control (RBAC) | Azure resources: subscriptions, workspaces, VMs | Owner, Contributor |
+
+The personal account that created the subscription is its Owner. The tenant admin needed its own Azure role, so it was given **Contributor** on the subscription: enough to create and delete resources, but not to grant access to anyone else, which only Owner can. Least privilege, applied.
+
+A broader shortcut exists: a Global Administrator can switch on *access management for Azure resources* and give itself rights over every subscription in the tenant. It is a legitimate recovery feature and was not used. It is also a step an attacker who takes over a Global Administrator would use, which makes it something to detect in the audit log rather than a convenience.
+
+### The role arrived as eligible, not active
+
+After the assignment, the admin still saw no subscription. The subscription's role assignment list showed why: the state was **Eligible, time-bound**, not Active. With Entra ID P2 in the tenant, the assignment had been made through **Privileged Identity Management (PIM)**. An eligible role grants nothing until it is activated.
+
+Activation is done by the admin in PIM (My roles, Azure resources, Eligible assignments, Activate), with a duration and a written justification, and it can require MFA. The first attempt did not take effect; repeating the activation step by step did, and the role then appeared under Active assignments with an end time.
+
+The eligible assignment was kept rather than replaced with a permanent one. The lab admin now has no standing access to Azure: access is requested when needed, comes with a logged reason, and expires on its own. When the portal shows no subscriptions at the start of a session, the cause is an expired activation, not a fault.
+
+## The P2 trial: reading the payment before clicking
+
+Activating the Entra ID P2 trial required a payment method, with a total of €0.00.
+
+The first attempt used a single-use virtual card, which had worked for the Azure free account sign-up. The card provider declined it with the reason *recurring payments are not supported*. Microsoft had submitted the €0.00 authorisation as a recurring (subscription) payment, not a one-off check.
+
+Because of that, the next question was whether the trial converts to a paid subscription by itself. The trial page in the Entra admin center answers it: 100 licences for 30 days, and "if you wish to upgrade to a paid version, you will need to purchase Microsoft Entra ID P2." No automatic conversion. A dedicated, revocable virtual card was used to activate it, and that card is deleted once the trial is confirmed.
+
+### Licence assignment needs a usage location
+
+Assigning the first P2 licence failed:
+
+```text
+License assignment cannot be done for user with invalid usage location.
+```
+
+Microsoft licences are tied to a country, and users created in the portal have no usage location by default. Setting it to Croatia on the user and assigning again worked: 1 of 100 licences assigned.
+
+Users synchronised from `dc01` will arrive without a usage location in the same way, so this is a problem to solve during synchronisation rather than one user at a time.
+
+## Test users and group-based licensing
+
+Three cloud-only test users (`alice`, `bob`, `carol`) stand in for ordinary staff: no admin roles, usage location set at creation. Their sign-in names are user principal names in the tenant's `onmicrosoft.com` domain. They look like email addresses, but these users have no mailbox, which is why the directory's Mail field stays empty.
+
+The first sign-in as `alice` required a password change (the admin only ever knew a temporary one) and MFA registration, enforced by security defaults for ordinary users as well as administrators.
+
+Licences are assigned through a security group, `lab-users`, rather than user by user: every member receives Entra ID P2 automatically, and the same group will be the target of Conditional Access. This is also the answer to the usage-location problem at scale, together with setting usage location during synchronisation.
+
+## Sign-in logs into Log Analytics
+
+| Component | Setting |
+|---|---|
+| Resource group | `rg-lab`, tagged with its project and a delete-by date |
+| Workspace | `law-lab`, an EU region, pay-as-you-go per GB |
+| Daily cap | Set, so a mistake cannot use the credit overnight |
+| Diagnostic setting | `entra-to-law`: AuditLogs, SignInLogs, NonInteractiveUserSignInLogs, ServicePrincipalSignInLogs, RiskyUsers, UserRiskEvents |
+
+The workspace pricing page recommends *pay-as-you-go*. That is the workspace's billing tier (per GB ingested), not the subscription upgrade of the same name; the commitment tiers start at 100 GB a day and make no sense for a lab sending megabytes.
+
+Only events that happen after the diagnostic setting is saved reach the workspace. Earlier sign-ins stay in Entra's own log and are never exported, so test sign-ins were made after saving it.
+
+### First query: proving the pipeline
+
+Saving a diagnostic setting proves nothing about delivery, so the pipeline was tested the only way that counts, by querying the workspace for real events:
+
+```kusto
+SigninLogs
+| project TimeGenerated, UserPrincipalName, ResultType, ResultDescription, AppDisplayName
+| order by TimeGenerated desc
+```
+
+Three rows came back, all to the Azure portal:
+
+| Order | Account | ResultType | Meaning |
+|---|---|---|---|
+| 1 | admin | 0 | Successful sign-in |
+| 2 | alice | 50055 | *The password is expired* |
+| 3 | alice | 0 | Successful sign-in, a few minutes later |
+
+The middle row is worth reading closely. Error 50055 looks like a failure, but it is the first-sign-in password change: a user created with a temporary password is treated as having an expired one. Followed minutes later by a success from the same user, it is ordinary onboarding, not an attack. Read without that context, a rule counting failed sign-ins would flag every new starter on their first day. Knowing what a result code means in the life of an account is part of tuning a detection, the same lesson as the Suricata noise baseline in [doc 03](./03-siem-wazuh-discord.md).
+
+## Conditional Access: design before build
+
+The first policy was designed on paper before anything was clicked. A Conditional Access policy answers six questions:
+
+| Question | Decision | Reason |
+|---|---|---|
+| Name | `CA001-Require-MFA-lab-users` | A numbered pattern keeps a growing policy list readable |
+| Include | The `lab-users` group | A narrow first target: a mistake affects three test users, not the tenant |
+| Exclude | `breakglass` | The recovery account is excluded from every policy, so a faulty policy can never lock out the last way in |
+| Target resources | All resources | Start closed and exclude a specific app if it breaks, rather than listing apps and leaving every new one unprotected |
+| Grant | Grant access, require MFA | The control this policy exists to enforce |
+| State | Report-only | Every sign-in is evaluated and logged, nothing is enforced, until the effect has been checked |
+
+### Why the main admin is not excluded
+
+The first draft of this design excluded the main admin account instead of the break-glass account, on the reasoning that administrators get stronger protection elsewhere. The goal was right and the method was wrong.
+
+Conditional Access policies stack: when several apply to one sign-in, all of their requirements must be met. The production design for administrators is a second policy, not an exclusion:
+
+| Policy | Who | Requires | Excludes |
+|---|---|---|---|
+| CA001 | Users (here `lab-users`, in production all users) | Any MFA | `breakglass` |
+| CA002 (designed, not built in this lab) | The Global Administrator **role** | Phishing-resistant MFA (a FIDO2 security key or passkey) | `breakglass` |
+
+A hardware key satisfies both policies at once, so nothing conflicts. Keeping the admin inside CA001 is the safety net: if CA002 were ever disabled or misconfigured, the admin would still need MFA. Excluding the admin from CA001 would have left the most powerful account with no MFA requirement the moment CA002 failed. CA002 targets the role rather than a named user, so anyone who becomes a Global Administrator later is covered automatically, and its key must be registered before the policy is enforced.
+
+The break-glass account stays protected in a different way: a long random password, its own MFA, no daily use, and an alert on every sign-in.
+
+### Report-only results: what CA001 would have done
+
+Before checking, two predictions were written down: `alice` (in `lab-users`) would show success, and the admin (not in `lab-users`) would show not applied.
+
+Then `alice` signed in from the usual workstation with her password, and **was not asked for MFA**. Security defaults treat ordinary users differently from administrators: users must register MFA, but are only challenged when Microsoft judges a sign-in risky, while administrators are challenged on every sign-in. A familiar device and network looked safe, so she went straight in.
+
+The sign-in logs took well over 15 minutes to reach the workspace, and for a while the query returned nothing. The first check was whether the sign-in existed at all, by removing every filter, not whether the query was wrong. Once the data arrived:
+
+```kusto
+SigninLogs
+| where TimeGenerated > ago(1d)
+| mv-expand CAP = ConditionalAccessPolicies
+| where tostring(CAP.displayName) == "CA001-Require-MFA-lab-users"
+| project TimeGenerated, UserPrincipalName, ResultType, PolicyResult = tostring(CAP.result)
+| order by TimeGenerated desc
+```
+
+| Account | PolicyResult | Meaning |
+|---|---|---|
+| alice | `reportOnlyInterrupted` | CA001 would have stopped the sign-in and asked for MFA |
+| admin | `reportOnlyNotApplied` | Outside CA001's scope, as designed |
+
+`ConditionalAccessPolicies` holds a list with one entry per policy in the tenant, so `mv-expand` turns it into one row per policy before filtering, and `tostring()` makes the comparison reliable on a dynamic value.
+
+Three findings come out of this:
+
+- **CA001 adds protection that security defaults does not give.** On the same sign-in, security defaults let the user in without MFA; CA001 would have required it. That is measured on a real sign-in, before anything was enforced.
+- **Report-only policies are evaluated while security defaults is still on.** The expectation before testing was that they might not be evaluated at all. The data showed otherwise, which means a rollout can be measured first and security defaults switched off afterwards.
+- **One prediction was wrong, for a useful reason.** `alice` was expected to show success because she had registered MFA. She had registered it, but had not *performed* it on this sign-in. Registered and performed are different things, and only the second satisfies a policy.
+
+### Gap analysis before switching off security defaults
+
+Turning security defaults off removes everything it did, not only what CA001 replaces. Security defaults gave three protections:
+
+| Security defaults protection | Replaced by |
+|---|---|
+| MFA registration and challenges for users | CA001 (`lab-users` here, all users in production) |
+| MFA on every administrator sign-in | **CA002-Require-MFA-admins**: targets the Global Administrator *role*, not a named user |
+| Blocking legacy authentication, which cannot perform MFA at all | **CA003-Block-legacy-auth**: all users, client apps limited to Exchange ActiveSync and other clients, block access |
+
+CA001 alone would have left the main admin able to sign in with a password only, the moment security defaults went off. CA003 is the first policy aimed at *all users*; the client-app condition is what stops "block all users, all resources" from blocking everyone.
+
+All three policies exclude only `breakglass`. The break-glass account still meets MFA at Microsoft's admin portals, which Microsoft now requires for every account regardless of tenant policy, and is covered by its own sign-in alert.
+
+### What If before enforcement
+
+The What If tool evaluates policies against a simulated sign-in instantly, without waiting for logs. Predictions were made first, then checked:
+
+| Test | User | Client app | Policies that apply |
+|---|---|---|---|
+| 1 | alice | Browser | CA001 |
+| 2 | alice | Other clients (legacy) | CA001 and CA003; the block wins |
+| 3 | admin | Browser | CA002 |
+| 4 | breakglass | Browser | None |
+| 5 | breakglass | Other clients | None |
+
+Tests 4 and 5 are the ones that matter most before enforcement: whatever goes wrong with the policies, the recovery account is never affected. When several policies apply, every requirement has to be met and a block always wins, which is why test 2 ends in a block even though CA001 alone would grant access after MFA.
+
+### Enforcement
+
+The switch was done in one sitting, in an order that keeps the gap as short as possible:
+
+1. Break-glass credentials ready, but not used. The existing admin session kept open as the first way back.
+2. Security defaults disabled, with the reason *my organization is using Conditional Access*.
+3. CA001, CA002 and CA003 switched from report-only to **On** straight away. The portal warned that CA002 applies to the signed-in administrator; that was expected, because the admin had MFA registered.
+4. Tested from a separate browser session: the admin was asked for MFA (CA002), and `alice` was asked for MFA (CA001).
+
+The `alice` result is the before-and-after in one line. The day before, under security defaults, she signed in from the same workstation without being asked for MFA. With CA001 enforced, she is asked every time.
+
+## Not done yet
+
+- **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
+- **Sentinel:** Microsoft Sentinel on `law-lab`, in the Defender portal
+- **KQL detections:** failed sign-ins, success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
+- **Clean-up:** billable resources removed before the credit expires
+
+## Verification
+
+- [x] Budget alert created before any resource
+- [x] Spending limit left on; no upgrade to pay-as-you-go
+- [x] Tenant-native Global Administrator created, MFA registered under security defaults
+- [x] Entra ID P2 trial active (P1 and P2 entitlements of 100 each), confirmed not to auto-convert
+- [x] P2 licence assigned to the admin account after setting its usage location
+- [x] Break-glass account created, MFA registered, role confirmed and sign-in tested
+- [x] Tenant admin given Contributor on the subscription as a PIM-eligible role; activation tested
+- [ ] Cloud Sync from `dc01` working
+- [x] CA001 designed and created in report-only mode, break-glass excluded
+- [x] CA001 report-only results checked in the sign-in logs (`alice` interrupted, admin not applied)
+- [x] Gap analysis done: CA002 (admins) and CA003 (legacy auth) created in report-only
+- [x] What If: all five scenarios matched predictions; break-glass unaffected by every policy
+- [x] Security defaults switched off; CA001–CA003 enforced; admin and `alice` both challenged for MFA
+- [x] Three test users created; first sign-in enforced password change and MFA
+- [x] Licences assigned through the `lab-users` group
+- [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
+- [x] Sign-in events confirmed arriving in `law-lab` with a KQL query
+- [ ] Sentinel enabled on the workspace
+- [ ] KQL queries written and tested
+- [ ] Billable resources deleted before the credit end date
