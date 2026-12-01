@@ -1,6 +1,6 @@
-# 10 — Cloud Identity with Microsoft Entra ID (draft, in progress)
+# 10 — Cloud Identity with Microsoft Entra ID (work in progress)
 
-> **Status: draft.** This document is written as the work happens. Sections marked *Not done yet* describe the plan, not results.
+> **Status: work in progress, last updated 1 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
 
 ## Overview
 
