@@ -161,6 +161,36 @@ A hardware key satisfies both policies at once, so nothing conflicts. Keeping th
 
 The break-glass account stays protected in a different way: a long random password, its own MFA, no daily use, and an alert on every sign-in.
 
+### Report-only results: what CA001 would have done
+
+Before checking, two predictions were written down: `alice` (in `lab-users`) would show success, and the admin (not in `lab-users`) would show not applied.
+
+Then `alice` signed in from the usual workstation with her password, and **was not asked for MFA**. Security defaults treat ordinary users differently from administrators: users must register MFA, but are only challenged when Microsoft judges a sign-in risky, while administrators are challenged on every sign-in. A familiar device and network looked safe, so she went straight in.
+
+The sign-in logs took well over 15 minutes to reach the workspace, and for a while the query returned nothing. The first check was whether the sign-in existed at all, by removing every filter, not whether the query was wrong. Once the data arrived:
+
+```kusto
+SigninLogs
+| where TimeGenerated > ago(1d)
+| mv-expand CAP = ConditionalAccessPolicies
+| where tostring(CAP.displayName) == "CA001-Require-MFA-lab-users"
+| project TimeGenerated, UserPrincipalName, ResultType, PolicyResult = tostring(CAP.result)
+| order by TimeGenerated desc
+```
+
+| Account | PolicyResult | Meaning |
+|---|---|---|
+| alice | `reportOnlyInterrupted` | CA001 would have stopped the sign-in and asked for MFA |
+| admin | `reportOnlyNotApplied` | Outside CA001's scope, as designed |
+
+`ConditionalAccessPolicies` holds a list with one entry per policy in the tenant, so `mv-expand` turns it into one row per policy before filtering, and `tostring()` makes the comparison reliable on a dynamic value.
+
+Three findings come out of this:
+
+- **CA001 adds protection that security defaults does not give.** On the same sign-in, security defaults let the user in without MFA; CA001 would have required it. That is measured on a real sign-in, before anything was enforced.
+- **Report-only policies are evaluated while security defaults is still on.** The expectation before testing was that they might not be evaluated at all. The data showed otherwise, which means a rollout can be measured first and security defaults switched off afterwards.
+- **One prediction was wrong, for a useful reason.** `alice` was expected to show success because she had registered MFA. She had registered it, but had not *performed* it on this sign-in. Registered and performed are different things, and only the second satisfies a policy.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
@@ -180,7 +210,7 @@ The break-glass account stays protected in a different way: a long random passwo
 - [x] Tenant admin given Contributor on the subscription as a PIM-eligible role; activation tested
 - [ ] Cloud Sync from `dc01` working
 - [x] CA001 designed and created in report-only mode, break-glass excluded
-- [ ] CA001 report-only results checked in the sign-in logs
+- [x] CA001 report-only results checked in the sign-in logs (`alice` interrupted, admin not applied)
 - [ ] CA001 enforced, security defaults switched off
 - [x] Three test users created; first sign-in enforced password change and MFA
 - [x] Licences assigned through the `lab-users` group
