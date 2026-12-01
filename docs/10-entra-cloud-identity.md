@@ -219,10 +219,20 @@ The What If tool evaluates policies against a simulated sign-in instantly, witho
 
 Tests 4 and 5 are the ones that matter most before enforcement: whatever goes wrong with the policies, the recovery account is never affected. When several policies apply, every requirement has to be met and a block always wins, which is why test 2 ends in a block even though CA001 alone would grant access after MFA.
 
+### Enforcement
+
+The switch was done in one sitting, in an order that keeps the gap as short as possible:
+
+1. Break-glass credentials ready, but not used. The existing admin session kept open as the first way back.
+2. Security defaults disabled, with the reason *my organization is using Conditional Access*.
+3. CA001, CA002 and CA003 switched from report-only to **On** straight away. The portal warned that CA002 applies to the signed-in administrator; that was expected, because the admin had MFA registered.
+4. Tested from a separate browser session: the admin was asked for MFA (CA002), and `alice` was asked for MFA (CA001).
+
+The `alice` result is the before-and-after in one line. The day before, under security defaults, she signed in from the same workstation without being asked for MFA. With CA001 enforced, she is asked every time.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
-- **Conditional Access:** report-only results checked in the sign-in logs, then CA001 enabled; security defaults switched off last
 - **Sentinel:** Microsoft Sentinel on `law-lab`, in the Defender portal
 - **KQL detections:** failed sign-ins, success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
@@ -241,7 +251,7 @@ Tests 4 and 5 are the ones that matter most before enforcement: whatever goes wr
 - [x] CA001 report-only results checked in the sign-in logs (`alice` interrupted, admin not applied)
 - [x] Gap analysis done: CA002 (admins) and CA003 (legacy auth) created in report-only
 - [x] What If: all five scenarios matched predictions; break-glass unaffected by every policy
-- [ ] CA001–CA003 enforced, security defaults switched off
+- [x] Security defaults switched off; CA001–CA003 enforced; admin and `alice` both challenged for MFA
 - [x] Three test users created; first sign-in enforced password change and MFA
 - [x] Licences assigned through the `lab-users` group
 - [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
