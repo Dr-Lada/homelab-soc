@@ -1,6 +1,6 @@
 # 10 — Cloud Identity with Microsoft Entra ID (work in progress)
 
-> **Status: work in progress, last updated 1 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
+> **Status: work in progress, last updated 2 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
 
 ## Overview
 
@@ -230,11 +230,63 @@ The switch was done in one sitting, in an order that keeps the gap as short as p
 
 The `alice` result is the before-and-after in one line. The day before, under security defaults, she signed in from the same workstation without being asked for MFA. With CA001 enforced, she is asked every time.
 
+## Microsoft Sentinel
+
+### Which portal, and why not the Defender portal
+
+Microsoft Sentinel is moving from the Azure portal to the Microsoft Defender portal; the Azure portal experience is supported until March 2027. The plan was to work in the Defender portal, where the job market is heading.
+
+Connecting a workspace to the Defender portal needs a Security Administrator in Entra ID **and** Owner on the subscription (or User Access Administrator plus Microsoft Sentinel Contributor). The lab admin holds only a PIM-eligible Contributor role, and Owner was deliberately not given to it, even temporarily: its job is administering the tenant, not owning the subscription.
+
+The subscription's existing Owner is the personal Microsoft account used to sign up, so that account was the natural choice for a one-time Owner-level step. The Defender portal refused it twice:
+
+- Without a tenant hint, the sign-in was routed to Microsoft's consumer side, where the account does not exist in the right tenant.
+- With the tenant ID added to the portal address, the sign-in failed with `AADSTS500200`: personal Microsoft accounts are not supported for this application unless invited into an organisation.
+
+The decision was to run Sentinel in the **Azure portal** for this lab. It works with the admin's normal Contributor activation and needs no new permission for anyone. This is a second reason, after licence activation, why a tenant should never be run from a personal account: it is an outside identity, and some administrative portals will not accept it at all.
+
+Enabling Sentinel on the workspace starts a 31-day trial in which the first 10 GB a day of analytics ingestion is free. The Entra logs from a handful of users are a tiny fraction of that.
+
+Entra logs already reach the workspace through the diagnostic setting `entra-to-law`. The Microsoft Entra ID data connector can create its own diagnostic setting, and a second setting pointing at the same workspace would store every sign-in twice: double the ingestion, and duplicate alerts. The existing setting is the only one.
+
+### Detection 1: any break-glass sign-in
+
+The break-glass account is excluded from every Conditional Access policy, so its protection is detection: any use of it should reach a human. The rule design was decided before it was written:
+
+| Setting | Decision | Reason |
+|---|---|---|
+| Results | **Successes and failures** | A failed attempt on an account that is never used means someone is guessing its password or touching it without reason |
+| Run every | 10 minutes | Frequency follows severity, not company size; the query looks at one account, so it is cheap |
+| Look back | 1 hour | Only limits how much data each run searches |
+| Which events count | **Logs that arrived in the last 10 minutes** (`ingestion_time()`) | See below |
+| Severity | High | Unexpected use of an emergency Global Administrator |
+
+```kusto
+SigninLogs
+| where ingestion_time() > ago(10m)
+| where UserPrincipalName startswith "breakglass"
+| project TimeGenerated, UserPrincipalName, ResultType, ResultDescription, IPAddress, AppDisplayName
+```
+
+**Why `ingestion_time()` and not `TimeGenerated`.** In this tenant, sign-in logs reached the workspace 15 to 30 minutes after the sign-in, sometimes longer. A rule that runs every 10 minutes and looks at the last 10 minutes of *sign-in time* would miss every late log. Widening the window to a day was the first idea, but a rule that runs every 10 minutes over the last day would find the same sign-in 144 times. Filtering on when the log *arrived* finds each sign-in exactly once, however late it is.
+
+`startswith` keeps the lab query short. In production the exact address would be matched with `==` or `=~`, so that a similarly named account could not be caught by accident.
+
+The rule was saved in Sentinel as a scheduled query rule, *Break-glass account sign-in (any result)*, that creates an incident.
+
+### Testing it: a sign-in that did not appear
+
+The 30 November break-glass sign-in happened before `entra-to-law` existed, so it was never exported, and the first query correctly returned nothing.
+
+A new test sign-in, with one wrong password first, then did not appear anywhere: not in the workspace, not in Entra's own sign-in log, and the account's sign-in count stayed at zero. A query that grouped all of the day's sign-ins by account showed the other accounts but not the break-glass one, which ruled out the filter and pointed at the sign-in itself. The most likely cause is the browser: private windows share one session, so a window opened while another was still signed in may have continued as that account. The test was repeated in a single fresh private window, with the account name checked on the page before signing out.
+
+The rule was created *before* that second sign-in was logged. Because it filters on arrival time, it should catch the sign-in whenever the log lands and raise an incident with no manual step: an end-to-end test of event, log, rule and incident.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
-- **Sentinel:** Microsoft Sentinel on `law-lab`, in the Defender portal
-- **KQL detections:** failed sign-ins, success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
+- **Break-glass detection test:** confirm the repeated test sign-in raises an incident; triage notes for it
+- **More KQL detections:** success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
 
 ## Verification
@@ -256,6 +308,8 @@ The `alice` result is the before-and-after in one line. The day before, under se
 - [x] Licences assigned through the `lab-users` group
 - [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
 - [x] Sign-in events confirmed arriving in `law-lab` with a KQL query
-- [ ] Sentinel enabled on the workspace
-- [ ] KQL queries written and tested
+- [x] Sentinel enabled on the workspace (Azure portal; Defender portal onboarding refused the personal Owner account)
+- [x] Detection 1 designed and saved as a scheduled rule: any break-glass sign-in, filtered on arrival time
+- [ ] Detection 1 raises an incident from a real test sign-in
+- [ ] Further KQL detections written and tested
 - [ ] Billable resources deleted before the credit end date
