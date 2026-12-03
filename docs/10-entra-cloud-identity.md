@@ -1,6 +1,6 @@
 # 10 — Cloud Identity with Microsoft Entra ID (work in progress)
 
-> **Status: work in progress, last updated 2 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
+> **Status: work in progress, last updated 3 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
 
 ## Overview
 
@@ -232,7 +232,7 @@ The `alice` result is the before-and-after in one line. The day before, under se
 
 ## Microsoft Sentinel
 
-### Which portal, and why not the Defender portal
+### Which portal: a refusal, then an automatic connection
 
 Microsoft Sentinel is moving from the Azure portal to the Microsoft Defender portal; the Azure portal experience is supported until March 2027. The plan was to work in the Defender portal, where the job market is heading.
 
@@ -243,7 +243,9 @@ The subscription's existing Owner is the personal Microsoft account used to sign
 - Without a tenant hint, the sign-in was routed to Microsoft's consumer side, where the account does not exist in the right tenant.
 - With the tenant ID added to the portal address, the sign-in failed with `AADSTS500200`: personal Microsoft accounts are not supported for this application unless invited into an organisation.
 
-The decision was to run Sentinel in the **Azure portal** for this lab. It works with the admin's normal Contributor activation and needs no new permission for anyone. This is a second reason, after licence activation, why a tenant should never be run from a personal account: it is an outside identity, and some administrative portals will not accept it at all.
+The decision was to run Sentinel in the **Azure portal** for this lab, with the admin's normal Contributor activation and no new permission for anyone. That turned out not to matter: after Sentinel was enabled, every Sentinel page in the Azure portal forwarded to the Defender portal, and the Defender settings showed `law-lab` as the **connected primary workspace**. Microsoft connects new customers' workspaces to the Defender portal automatically. The manual onboarding was refused; the automatic one needed neither the personal account nor Owner for the admin.
+
+The refusal still makes a point: a tenant should never be run from a personal account. It is an outside identity, and some administrative portals will not accept it at all.
 
 Enabling Sentinel on the workspace starts a 31-day trial in which the first 10 GB a day of analytics ingestion is free. The Entra logs from a handful of users are a tiny fraction of that.
 
@@ -272,20 +274,52 @@ SigninLogs
 
 `startswith` keeps the lab query short. In production the exact address would be matched with `==` or `=~`, so that a similarly named account could not be caught by accident.
 
-The rule was saved in Sentinel as a scheduled query rule, *Break-glass account sign-in (any result)*, that creates an incident.
+The rule was saved as a scheduled query rule, *Break-glass account sign-in (any result)*, that creates an incident. It is mapped to MITRE ATT&CK **T1078.004, Valid Accounts: Cloud Accounts**: the activity it watches for is the use of a real, valid cloud account, not an exploit. The rule editor's Initial Access list also offered T1664, which belongs to the mobile matrix and was left out, because a wrong mapping shows false coverage.
 
-### Testing it: a sign-in that did not appear
+### Testing it: late logs, eight incidents, one rule
 
 The 30 November break-glass sign-in happened before `entra-to-law` existed, so it was never exported, and the first query correctly returned nothing.
 
-A new test sign-in, with one wrong password first, then did not appear anywhere: not in the workspace, not in Entra's own sign-in log, and the account's sign-in count stayed at zero. A query that grouped all of the day's sign-ins by account showed the other accounts but not the break-glass one, which ruled out the filter and pointed at the sign-in itself. The most likely cause is the browser: private windows share one session, so a window opened while another was still signed in may have continued as that account. The test was repeated in a single fresh private window, with the account name checked on the page before signing out.
+A new test sign-in, with one wrong password first, then did not appear anywhere that day: not in the workspace, not in Entra's own sign-in log, and the account's sign-in count stayed at zero. A query that grouped the day's sign-ins by account showed the other accounts but not the break-glass one, which ruled out the filter. The first explanation was the browser (private windows share one session) and the test was repeated in a single fresh private window. That explanation was wrong: both sign-ins were real and were logged, just very late, as the incidents below show.
 
-The rule was created *before* that second sign-in was logged. Because it filters on arrival time, it should catch the sign-in whenever the log lands and raise an incident with no manual step: an end-to-end test of event, log, rule and incident.
+The rule was created before either sign-in reached the workspace. Because it filters on arrival time, it caught both when their logs landed, with no manual step. The next morning the incident table held **eight** incidents for the two sign-ins:
+
+```kusto
+SecurityIncident
+| where TimeGenerated > ago(2d)
+| summarize arg_max(TimeGenerated, *) by IncidentNumber
+| project IncidentNumber, Title, Severity, Status, CreatedTime
+```
+
+`SecurityIncident` writes a new row each time an incident changes, so `arg_max` keeps only the latest row per incident. The eight distinct incidents were created in three waves (3, 4 and 1 incident), each wave within two seconds. A sign-in with a wrong password, an MFA step and a success is several log rows; the rows arrived in batches; and the rule was set to *trigger an alert for each event*, so every row in every batch became its own alert and its own incident.
+
+The detection worked end to end. The output did not: eight incidents for one test is the alert fatigue that teaches analysts to ignore a rule.
+
+**Closing them.** All eight were resolved as **Benign Positive, Security testing**, with a comment. *Benign positive* means the rule fired correctly on real activity that was not harmful. *False positive* would have recorded the rule as wrong, and the rule's statistics would later have said so.
+
+### Tuning: one event, one incident
+
+Two settings, each fixing a different layer:
+
+| Setting | Changed to | Fixes |
+|---|---|---|
+| Event grouping (rule logic) | Group all events into a single alert | One rule run produces one alert, however many log rows it finds |
+| Incident correlation (Defender) | Enabled | Related alerts close together join one incident |
+
+In the Defender portal, incident creation for analytics rules is handled by Defender's correlation engine, not by the rule's own alert-grouping settings from the Azure portal.
+
+### Permissions: Contributor was not enough to manage rules
+
+Editing the rule in the Defender portal failed: the *Analytics* page opened the workspace settings instead, and *Enable correlation* was greyed out with *you don't have permission to edit the selected rule*. The admin had an active Contributor role on the subscription, and a fresh sign-in after activation did not change it.
+
+Two causes were possible: the activation not reaching the portal, or the portal expecting a Sentinel-specific role. The first was ruled out, and the second was tested by giving the admin **Microsoft Sentinel Contributor** on `rg-lab` only, as a PIM-eligible role activated when needed. Rule editing and correlation then worked. The role is scoped to the resource group that holds Sentinel and covers Sentinel content and nothing outside it.
+
+One habit came out of this: after activating a role in PIM, sign out of the portal and back in. A tab opened before the activation does not know about it.
 
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
-- **Break-glass detection test:** confirm the repeated test sign-in raises an incident; triage notes for it
+- **Tuning test:** one planned break-glass sign-in should now produce a single incident
 - **More KQL detections:** success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
 
@@ -308,8 +342,12 @@ The rule was created *before* that second sign-in was logged. Because it filters
 - [x] Licences assigned through the `lab-users` group
 - [x] Workspace `law-lab` with daily cap; diagnostic setting `entra-to-law` saved
 - [x] Sign-in events confirmed arriving in `law-lab` with a KQL query
-- [x] Sentinel enabled on the workspace (Azure portal; Defender portal onboarding refused the personal Owner account)
+- [x] Sentinel enabled; workspace connected to the Defender portal automatically after the manual onboarding was refused
 - [x] Detection 1 designed and saved as a scheduled rule: any break-glass sign-in, filtered on arrival time
-- [ ] Detection 1 raises an incident from a real test sign-in
+- [x] Detection 1 raised incidents from two real test sign-ins, end to end, with no manual step
+- [x] Eight test incidents resolved as Benign Positive, Security testing
+- [x] Rule tuned: single alert per run, incident correlation on, mapped to T1078.004
+- [x] Admin given PIM-eligible Microsoft Sentinel Contributor on `rg-lab` for rule management
+- [ ] Tuning confirmed: one test sign-in produces one incident
 - [ ] Further KQL detections written and tested
 - [ ] Billable resources deleted before the credit end date
