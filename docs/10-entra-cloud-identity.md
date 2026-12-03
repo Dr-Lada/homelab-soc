@@ -308,6 +308,27 @@ Two settings, each fixing a different layer:
 
 In the Defender portal, incident creation for analytics rules is handled by Defender's correlation engine, not by the rule's own alert-grouping settings from the Azure portal.
 
+### The missing piece: entity mapping
+
+The first test after tuning, two separate break-glass sign-ins (one clean, one with a wrong password first), produced **four** incidents instead of eight: event grouping was working, correlation was not.
+
+Defender correlates alerts that share **entities**: the same account, IP address or device. The rule returned `UserPrincipalName` and `IPAddress` columns but never declared what they were, so to Defender the four alerts were anonymous and had nothing in common. Entity mapping had been left at its defaults when the rule was created.
+
+| Entity | Identifier | Column |
+|---|---|---|
+| Account | FullName | `UserPrincipalName` |
+| IP | Address | `IPAddress` |
+
+The next test produced **one incident** containing all the alerts.
+
+| Change | Incidents from one test |
+|---|---|
+| Original rule (an alert for each event) | 8 |
+| Event grouping: one alert per rule run | 4 |
+| Entity mapping: account and IP declared | **1** |
+
+Entity mapping matters beyond grouping: the incident now shows the break-glass account as a user entity with its other activity, and the IP as an entity that can be looked up, which is where triage starts.
+
 ### Permissions: Contributor was not enough to manage rules
 
 Editing the rule in the Defender portal failed: the *Analytics* page opened the workspace settings instead, and *Enable correlation* was greyed out with *you don't have permission to edit the selected rule*. The admin had an active Contributor role on the subscription, and a fresh sign-in after activation did not change it.
@@ -319,7 +340,6 @@ One habit came out of this: after activating a role in PIM, sign out of the port
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
-- **Tuning test:** one planned break-glass sign-in should now produce a single incident
 - **More KQL detections:** success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
 
@@ -348,6 +368,6 @@ One habit came out of this: after activating a role in PIM, sign out of the port
 - [x] Eight test incidents resolved as Benign Positive, Security testing
 - [x] Rule tuned: single alert per run, incident correlation on, mapped to T1078.004
 - [x] Admin given PIM-eligible Microsoft Sentinel Contributor on `rg-lab` for rule management
-- [ ] Tuning confirmed: one test sign-in produces one incident
+- [x] Tuning confirmed: with entity mapping, a test produces one incident (8, then 4, then 1)
 - [ ] Further KQL detections written and tested
 - [ ] Billable resources deleted before the credit end date
