@@ -1,6 +1,6 @@
 # 10 — Cloud Identity with Microsoft Entra ID (work in progress)
 
-> **Status: work in progress, last updated 3 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
+> **Status: work in progress, last updated 4 December 2026.** This document is updated at the end of each lab session. Everything above *Not done yet* has been done and checked; that section and the unticked boxes under *Verification* describe the plan, not results.
 
 ## Overview
 
@@ -337,10 +337,65 @@ Two causes were possible: the activation not reaching the portal, or the portal 
 
 One habit came out of this: after activating a role in PIM, sign out of the portal and back in. A tab opened before the activation does not know about it.
 
+### Detection 2: a successful sign-in after repeated password failures
+
+Several wrong passwords followed by a success can be a user who forgot and remembered, or an attacker who guessed right. The two look the same in the log; context separates them (the usual IP and country, a reset request, whether MFA followed). The rule's job is to surface the pattern so a person checks.
+
+**Design decisions**
+
+| Question | Decision | Reason |
+|---|---|---|
+| What counts as a failure | Only `50126`, wrong password | Counting every non-success row also counts the normal *MFA required* step, so an ordinary user signing in three times would look like a guessing attack |
+| How many, how fast | 3 in a 5-minute block | Sensitive on purpose for a lab; around 5 in 10 minutes is a common production choice, below Entra's lockout at 10 attempts |
+| Failures without a success | Not this rule | The password held, so the account is not taken over; that is a lower-severity pattern for its own rule |
+| Severity | Medium | Most hits are users who forgot a password, but each one needs checking for a breach |
+| MITRE ATT&CK | T1110.001, Password Guessing | Many passwords against one account. Password spraying (T1110.003) is one password against many accounts, and this rule cannot see it |
+
+**Testing it with a positive and a negative case**
+
+| User | Pattern created | Expected |
+|---|---|---|
+| alice | wrong passwords, then the right one | alert |
+| bob | wrong passwords, then the right one | alert |
+| carol | six wrong passwords, then gave up | no alert |
+
+Counting failures alone showed all three users, as predicted: the first half of a detection cannot tell a takeover from a user who gave up. Joining the failures with later successes removed Carol, but also removed Alice.
+
+Alice's raw timeline explained it. Her success came *between* her wrong passwords: three failures, a success, then more failures in the same 5-minute block. The first version only accepted a success after the *last* failure, so it missed her. An attacker's tool can produce exactly that shape (it guesses right on the third try and keeps sending attempts for a few seconds), so the rule was changed to accept a success at any point after the *first* failure in the block. The next run returned Alice and Bob, and not Carol.
+
+```kusto
+let failures = SigninLogs
+| where tostring(ResultType) == "50126"
+| summarize Failures = count(), FirstFailure = min(TimeGenerated), LastFailure = max(TimeGenerated) by UserPrincipalName, bin(TimeGenerated, 5m)
+| where Failures >= 3;
+let successes = SigninLogs
+| where tostring(ResultType) == "0"
+| project UserPrincipalName, SuccessTime = TimeGenerated, SuccessIP = IPAddress;
+failures
+| join kind=inner successes on UserPrincipalName
+| where SuccessTime between (FirstFailure .. LastFailure + 15m)
+| summarize Failures = max(Failures), FirstFailure = min(FirstFailure), FirstSuccessAfter = min(SuccessTime), SuccessIP = take_any(SuccessIP) by UserPrincipalName
+```
+
+`let` names two result sets, and `join kind=inner` keeps only users in both, which is what drops a user with failures and no success. The `between` line makes the success belong to the failures: no earlier than the first failure, no later than 15 minutes after the last.
+
+Two details from the raw data: one wrong-password attempt was sometimes logged as two rows in the same second, which inflates counts slightly; and `bin()` cuts the clock into fixed 5-minute slices, so attempts that cross a boundary are split between two blocks.
+
+**As a scheduled rule**
+
+| Setting | Value | Reason |
+|---|---|---|
+| Run every / look back | 1 hour / 2 hours | The pattern spans up to about 20 minutes and logs arrive up to an hour late, so each run must see both the failures and the success |
+| Event grouping | One alert per run | Learned from detection 1 |
+| Entity mapping | Account = `UserPrincipalName`; IP = the IP of the *successful* sign-in | Correlation needs entities, and the success IP is the analyst's first question |
+| Incident correlation | Enabled | Overlapping runs can find the same event twice; correlation puts both in one incident |
+
+The overlap and the hourly schedule mean an alert can arrive up to about two hours after the event. That is acceptable for a Medium rule; a faster version would need the arrival-time filtering used in detection 1, which is harder to combine with a join.
+
 ## Not done yet
 
 - **Hybrid identity:** Microsoft Entra Cloud Sync from `dc01`, including usage location for synchronised users
-- **More KQL detections:** success after failures, sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
+- **More KQL detections:** password spraying (many accounts, few failures each, from one IP), sign-ins from two countries minutes apart, new app consent, and an absence alert when sign-in logs stop arriving
 - **Clean-up:** billable resources removed before the credit expires
 
 ## Verification
@@ -369,5 +424,7 @@ One habit came out of this: after activating a role in PIM, sign out of the port
 - [x] Rule tuned: single alert per run, incident correlation on, mapped to T1078.004
 - [x] Admin given PIM-eligible Microsoft Sentinel Contributor on `rg-lab` for rule management
 - [x] Tuning confirmed: with entity mapping, a test produces one incident (8, then 4, then 1)
+- [x] Detection 2 (success after repeated failures) designed, tested with positive and negative cases, fixed after a missed case, saved as a scheduled rule with entities, MITRE T1110.001 and correlation
+- [ ] Detection 2 raises one Medium incident from a fresh test, and none for the negative case
 - [ ] Further KQL detections written and tested
 - [ ] Billable resources deleted before the credit end date
